@@ -15,6 +15,7 @@ import torch
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.multimodal.pyav_utils import require_safe_pyav_stack
 from vllm.utils.import_utils import PlaceholderModule, check_torchcodec_available
 from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.registry import ExtensionManager
@@ -1138,6 +1139,7 @@ class VideoBackend(
             assert not frame_recovery, (
                 "frame_recovery is only available for `opencv` backend"
             )
+            require_safe_pyav_stack(av.library_versions)
             with av.open(BytesIO(data)) as container:
                 stream = container.streams.video[0]
                 _check_frame_pixel_limit(stream.width, stream.height)

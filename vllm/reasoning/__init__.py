@@ -20,7 +20,7 @@ Example:
 
 
 _REASONING_PARSERS_TO_REGISTER = {
-    "telechat": (
+    "telechat4": (
         "telechat_reasoning_parser",
         "TeleChatReasoningParser",
     ),

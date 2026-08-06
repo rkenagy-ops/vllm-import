@@ -103,6 +103,7 @@ from .qwen2_vl import Qwen2VLDummyInputsBuilder as Qwen2_5_VLDummyInputsBuilder
 from .qwen2_vl import (
     Qwen2VLMultiModalProcessor,
     Qwen2VLProcessingInfo,
+    _validate_qwen2_vl_input_geometry,
 )
 from .utils import (
     AutoWeightsLoader,
@@ -1433,10 +1434,22 @@ class Qwen2_5_VLForConditionalGeneration(
         self, image_input: Qwen2_5_VLImageInputs
     ) -> tuple[torch.Tensor, ...]:
         grid_thw = image_input["image_grid_thw"]
-        assert grid_thw.ndim == 2
+        input_type = image_input["type"]
+        input_tensor = (
+            image_input["image_embeds"]
+            if input_type == "image_embeds"
+            else image_input["pixel_values"]
+        )
+        sizes = _validate_qwen2_vl_input_geometry(
+            modality="image",
+            input_type=input_type,
+            input_tensor=input_tensor,
+            grid_thw=grid_thw,
+            spatial_merge_size=self.visual.spatial_merge_size,
+        )
         grid_thw_list = grid_thw.tolist()
 
-        if image_input["type"] == "image_embeds":
+        if input_type == "image_embeds":
             image_embeds = image_input["image_embeds"].type(self.visual.dtype)
         else:
             pixel_values = image_input["pixel_values"]
@@ -1449,9 +1462,6 @@ class Qwen2_5_VLForConditionalGeneration(
             else:
                 image_embeds = self.visual(pixel_values, grid_thw=grid_thw_list)
 
-        # Split concatenated embeddings for each image item.
-        merge_size = self.visual.spatial_merge_size
-        sizes = (grid_thw.prod(-1) // merge_size // merge_size).tolist()
         return image_embeds.split(sizes)
 
     def _postprocess_image_embeds_evs(
@@ -1491,10 +1501,22 @@ class Qwen2_5_VLForConditionalGeneration(
         self, video_input: Qwen2_5_VLVideoInputs
     ) -> tuple[torch.Tensor, ...]:
         grid_thw = video_input["video_grid_thw"]
-        assert grid_thw.ndim == 2
+        input_type = video_input["type"]
+        input_tensor = (
+            video_input["video_embeds"]
+            if input_type == "video_embeds"
+            else video_input["pixel_values_videos"]
+        )
+        sizes = _validate_qwen2_vl_input_geometry(
+            modality="video",
+            input_type=input_type,
+            input_tensor=input_tensor,
+            grid_thw=grid_thw,
+            spatial_merge_size=self.visual.spatial_merge_size,
+        )
         grid_thw_list = grid_thw.tolist()
 
-        if video_input["type"] == "video_embeds":
+        if input_type == "video_embeds":
             video_embeds = video_input["video_embeds"].type(self.visual.dtype)
         else:
             pixel_values_videos = video_input["pixel_values_videos"]
@@ -1512,9 +1534,6 @@ class Qwen2_5_VLForConditionalGeneration(
             else:
                 video_embeds = self.visual(pixel_values_videos, grid_thw=grid_thw_list)
 
-        # Split concatenated embeddings for each video item.
-        merge_size = self.visual.spatial_merge_size
-        sizes = (grid_thw.prod(-1) // merge_size // merge_size).tolist()
         return video_embeds.split(sizes)
 
     def _postprocess_video_embeds_evs(
@@ -1954,6 +1973,14 @@ class Qwen2_5_VLForConditionalGeneration(
     ):
         modality = self.get_input_modality(mm_kwargs)
         grid_thw_list = self._get_grid_thw_by_modality(mm_kwargs)
+        pixel_values = self._get_pixel_values_by_modality(mm_kwargs)
+        _validate_qwen2_vl_input_geometry(
+            modality=modality,
+            input_type="pixel_values",
+            input_tensor=pixel_values,
+            grid_thw=grid_thw_list,
+            spatial_merge_size=self.visual.spatial_merge_size,
+        )
 
         # Keep replay metadata sized to the actual batch. The captured buffers
         # may be larger, but EncoderCudaGraphManager fills the remaining
@@ -1975,7 +2002,7 @@ class Qwen2_5_VLForConditionalGeneration(
             raise AssertionError("This line should be unreachable.")
 
         values = metadata | {
-            "pixel_values": self._get_pixel_values_by_modality(mm_kwargs),
+            "pixel_values": pixel_values,
         }
         return EncoderCudaGraphReplayBuffers(values=values)
 
@@ -1993,8 +2020,16 @@ class Qwen2_5_VLForConditionalGeneration(
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
+        modality = self.get_input_modality(mm_kwargs)
         pixel_values = self._get_pixel_values_by_modality(mm_kwargs)
         grid_thw = self._get_grid_thw_by_modality(mm_kwargs)
+        _validate_qwen2_vl_input_geometry(
+            modality=modality,
+            input_type="pixel_values",
+            input_tensor=pixel_values,
+            grid_thw=grid_thw,
+            spatial_merge_size=self.visual.spatial_merge_size,
+        )
         return self.visual(pixel_values, grid_thw)
 
     def forward(

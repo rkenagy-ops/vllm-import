@@ -77,7 +77,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
-from vllm.v1.worker.utils import is_residual_scattered_for_sp
+from vllm.v1.worker.utils import is_residual_scattered_for_sp, _iter_checksum_targets
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -253,6 +253,41 @@ class Worker(WorkerBase):
 
     def checkpoint_restore(self) -> None:
         checkpoint_restore_distributed_state()
+
+    def compute_weight_checksums(self) -> dict[str, str]:
+        """Return SHA-256 hex digests for every named parameter AND buffer.
+
+        Both named_parameters() and named_buffers() are included because some
+        quantization schemes (e.g. custom quantizers, LoRA) register
+        weight-bearing tensors as buffers, not as parameters.
+
+        Copies each tensor to CPU before hashing so the result is the same
+        regardless of which GPU the worker is on.  Non-persistent buffers
+        (RoPE sin/cos caches recomputed from config) are skipped because they
+        vary across restarts even when weights are unchanged.
+        """
+        import hashlib
+
+        tp_rank = get_tp_group().rank_in_group
+
+        checksums: dict[str, str] = {}
+
+        for name, tensor in _iter_checksum_targets(self.model_runner.model):
+            raw = tensor.data.contiguous().cpu().view(torch.uint8).numpy().tobytes()
+            checksums[f"{tp_rank}:{name}"] = hashlib.sha256(raw).hexdigest()
+        return checksums
+
+    def reset_weights(self) -> None:
+        """Exactly mirror the tensor set convered by compute_weight_checksums
+
+        compare reliably detects the change and nothing outside the checksum coverage is clobbered
+        """
+        for _, tensor in _iter_checksum_targets(self.model_runner.model):
+            if tensor.is_floating_point():
+                tensor_ = torch.randn_like(tensor)
+            if tensor.dtype == torch.bool:
+                tensor_ = torch.randint_like(tensor, 0, 2, dtype=torch.bool)
+            tensor.data.copy_(tensor_)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if (

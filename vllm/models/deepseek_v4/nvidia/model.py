@@ -1105,9 +1105,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         else:
             self._mtp_hidden_buffer = None
 
-        # Populate hc_attn_fn_broadcast for dummy load (load_weights is skipped).
-        self.finalize_mhc_broadcast_weights()
-
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -1550,6 +1547,10 @@ class DeepseekV4ForCausalLM(
         self.model.finalize_mega_moe_weights()
         self.model.finalize_mhc_broadcast_weights()
         return loaded_params
+
+    def process_weights_after_loading(self) -> None:
+        # Populate hc_attn_fn_broadcast for dummy load.
+        self.model.finalize_mhc_broadcast_weights()
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()

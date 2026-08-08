@@ -386,8 +386,9 @@ def _patch_first_rank_pp_group(monkeypatch):
 
 
 def test_deepseek_v4_mhc_broadcast_finalize_sums_hc_streams(monkeypatch):
-    """First finalize (run at __init__ so dummy load has a valid buffer)
-    allocates hc_attn_fn_broadcast as hc_attn_fn summed over hc streams."""
+    """First finalize (run via the loader's process_weights_after_loading
+    hook, so dummy load also gets a valid buffer) allocates
+    hc_attn_fn_broadcast as hc_attn_fn summed over hc streams."""
     _patch_first_rank_pp_group(monkeypatch)
     layer = _make_mhc_decoder_layer(hc_mult=2, hidden_size=8)
     model = SimpleNamespace(start_layer=0, end_layer=1, layers=[layer])

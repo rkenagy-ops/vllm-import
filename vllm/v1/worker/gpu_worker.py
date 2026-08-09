@@ -718,13 +718,14 @@ class Worker(WorkerBase):
 
         # If the connector provides a custom memory pool (e.g. Mooncake
         # NVLink/BAREX), use it for KV cache allocation; otherwise fall
-        # back to the standard CuMem pool.
-        connector = get_kv_transfer_group()
-        cm = (
-            connector.get_mem_pool_context()
-            if hasattr(connector, "get_mem_pool_context")
-            else None
-        )
+        # back to the standard CuMem pool. This only queries the top-level
+        # connector; MultiConnector does not currently expose child pools.
+        cm = None
+        if has_kv_transfer_group():
+            connector = get_kv_transfer_group()
+            get_ctx = getattr(connector, "get_mem_pool_context", None)
+            if get_ctx is not None:
+                cm = get_ctx()
         if cm is None:
             cm = self._maybe_get_memory_pool_context(tag="kv_cache")
         with cm:

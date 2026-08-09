@@ -1036,6 +1036,41 @@ class MooncakeStoreWorker:
             if vllm_config.kv_transfer_config
             else {}
         )
+
+        # Validate and create the custom memory pool before initializing the
+        # store so failures cannot leak a partially initialized store handle.
+        self._mem_pool: torch.cuda.MemPool | None = None
+        pool_type = str(extra_config.get("custom_mem_pool") or "").upper()
+        if pool_type:
+            if pool_type not in ("NVLINK", "BAREX"):
+                raise ValueError(
+                    f"Unsupported custom_mem_pool={pool_type!r}, "
+                    "expected 'NVLINK' or 'BAREX'"
+                )
+            if model_config.enable_sleep_mode:
+                raise ValueError(
+                    "custom_mem_pool is incompatible with "
+                    "enable_sleep_mode; sleep/wake relies on "
+                    "CuMemAllocator which cannot see the custom pool."
+                )
+            if model_config.enable_cumem_allocator:
+                raise ValueError(
+                    "custom_mem_pool is incompatible with "
+                    "enable_cumem_allocator; both use "
+                    "torch.cuda.MemPool but with different allocators."
+                )
+            device = torch.device("cuda", torch.cuda.current_device())
+            if pool_type == "NVLINK":
+                from mooncake.allocator import NVLinkAllocator
+
+                allocator = NVLinkAllocator.get_allocator(device)
+            else: # pool_type == "BAREX":
+                from mooncake.allocator import BarexAllocator
+
+                allocator = BarexAllocator.get_allocator(device)
+            self._mem_pool = torch.cuda.MemPool(allocator.allocator())
+            logger.info("Using Mooncake custom memory pool: %s", pool_type)
+
         self.store = MooncakeDistributedStore()
         local_ip = get_ip()
         local_hostname = rdma_utils.get_requester_local_hostname(local_ip)
@@ -1094,40 +1129,6 @@ class MooncakeStoreWorker:
             if store_config.enable_offload
             else None
         )
-
-        # Custom memory pool for KV cache allocation (NVLink / BAREX).
-        # When set, KV cache is allocated from a Mooncake-managed pool
-        # instead of the default CUDA or CuMem allocator.
-        self._mem_pool: torch.cuda.MemPool | None = None
-        pool_type = str(extra_config.get("custom_mem_pool", "")).upper()
-        if pool_type:
-            if model_config.enable_cumem_allocator:
-                raise ValueError(
-                    "custom_mem_pool is incompatible with "
-                    "enable_cumem_allocator; both use "
-                    "torch.cuda.MemPool but with different allocators."
-                )
-            if model_config.enable_sleep_mode:
-                raise ValueError(
-                    "custom_mem_pool is incompatible with "
-                    "enable_sleep_mode; sleep/wake relies on "
-                    "CuMemAllocator which cannot see the custom pool."
-                )
-            if pool_type == "NVLINK":
-                from mooncake.allocator import NVLinkAllocator
-
-                allocator = NVLinkAllocator.get_allocator(self.device)
-            elif pool_type == "BAREX":
-                from mooncake.allocator import BarexAllocator
-
-                allocator = BarexAllocator.get_allocator(self.device)
-            else:
-                raise ValueError(
-                    f"Unsupported custom_mem_pool={pool_type!r}, "
-                    "expected 'NVLINK' or 'BAREX'"
-                )
-            self._mem_pool = torch.cuda.MemPool(allocator.allocator())
-            logger.info("Using Mooncake custom memory pool: %s", pool_type)
 
         # Start lookup server on rank 0 for scheduler-side prefix queries
         self.lookup_server: LookupKeyServer | None = None

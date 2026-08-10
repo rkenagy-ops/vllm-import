@@ -576,10 +576,25 @@ class LocalSnapshotTools:
                     0o600,
                 )
             except FileExistsError as error:
-                if target.is_symlink() or target.read_bytes() != payload:
+                try:
+                    descriptor = os.open(
+                        target,
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                except OSError:
                     raise SnapshotRestoreError(
                         f"conflicting CRIU link remap exists: {target}"
                     ) from error
+                with os.fdopen(descriptor, "rb") as existing:
+                    metadata = os.fstat(existing.fileno())
+                    if (
+                        not stat.S_ISREG(metadata.st_mode)
+                        or metadata.st_uid != os.getuid()
+                        or existing.read() != payload
+                    ):
+                        raise SnapshotRestoreError(
+                            f"conflicting CRIU link remap exists: {target}"
+                        ) from error
                 continue
             with os.fdopen(descriptor, "wb") as output:
                 output.write(payload)

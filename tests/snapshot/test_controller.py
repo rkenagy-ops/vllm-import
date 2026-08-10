@@ -791,6 +791,53 @@ def test_restore_resets_child_log_to_captured_size(
     assert tools.restore(artifact) == 100
 
 
+def test_restore_checks_existing_link_remap_through_open_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir()
+    (artifact / "child.log").write_bytes(b"startup log")
+    (artifact / "child.log.snapshot-size").write_text("11\n")
+    saved_remaps = artifact / "link-remaps"
+    saved_remaps.mkdir()
+    (saved_remaps / "link_remap.270").write_bytes(b"semaphore state")
+
+    shm_dir = tmp_path / "shm"
+    shm_dir.mkdir()
+    target = shm_dir / "link_remap.270"
+    target.write_bytes(b"semaphore state")
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"semaphore state")
+
+    tools = LocalSnapshotTools()
+    tools.shm_dir = shm_dir
+    original_is_symlink = Path.is_symlink
+
+    def replace_target_after_check(path: Path) -> bool:
+        is_symlink = original_is_symlink(path)
+        if path == target:
+            assert not is_symlink
+            target.unlink()
+            target.symlink_to(replacement)
+        return is_symlink
+
+    monkeypatch.setattr(Path, "is_symlink", replace_target_after_check)
+
+    def fake_restore(action: str, artifact: Path, _arguments: list[str]) -> None:
+        assert action == "restore"
+        assert stat.S_ISREG(target.lstat().st_mode)
+        (artifact / "restored.pid").write_text("100")
+
+    monkeypatch.setattr(tools, "_criu", fake_restore)
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout="100"),
+    )
+
+    assert tools.restore(artifact) == 100
+
+
 def test_release_refuses_an_occupied_listener(tmp_path: Path):
     artifact = tmp_path / "snapshot"
     artifact.mkdir(mode=0o700)

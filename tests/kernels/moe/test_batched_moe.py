@@ -393,7 +393,7 @@ def _run_td(A, B, num_expert_tokens, use_td: bool):
     K = A.shape[2]
     N = B.shape[1]
     BM = BN = BK = 64
-    grid = (E, triton.cdiv(max_tokens, BM) * triton.cdiv(N, BN))
+    grid = (triton.cdiv(max_tokens, BM) * triton.cdiv(N, BN), E)
     batched_triton_kernel[grid](
         A,
         B,
@@ -535,3 +535,42 @@ def test_batched_triton_backend_mapping():
         == UnquantizedMoeBackend.BATCHED_TRITON
     )
     assert map_unquantized_backend("triton") == UnquantizedMoeBackend.TRITON
+
+
+# get_default_batched_config: tiles sized from per-expert rows, not total rows
+def test_batched_default_config_shrinks_m_tile_when_experts_are_thin():
+    from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
+        get_default_batched_config,
+    )
+    from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
+
+    # 512 * 6 / 64 = 48 rows per expert, under one 64-row tile.
+    base = get_default_config(512, 64, 1408, 2048, 6, None)
+    cfg = get_default_batched_config(512, 64, 1408, 2048, 6, None)
+    assert cfg["BLOCK_SIZE_M"] <= base["BLOCK_SIZE_M"]
+    assert cfg["BLOCK_SIZE_M"] == 64
+    assert cfg["BLOCK_SIZE_N"] == 32
+    assert cfg["BLOCK_SIZE_K"] == 32
+
+
+def test_batched_default_config_defers_to_shared_config_when_experts_are_full():
+    from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
+        get_default_batched_config,
+    )
+    from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
+
+    # 3072 * 6 / 64 = 288 rows per expert, several full tiles.
+    args = (3072, 64, 1408, 2048, 6, None)
+    assert get_default_batched_config(*args) == get_default_config(*args)
+
+
+def test_batched_default_config_keeps_blockwise_quant_k_tile():
+    from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
+        get_default_batched_config,
+    )
+
+    block_shape = [128, 128]
+    cfg = get_default_batched_config(512, 64, 1408, 2048, 6, "fp8_w8a8", block_shape)
+    # moe_mmk derives scale-group offsets from BLOCK_SIZE_K, so a mismatched
+    # K tile would straddle two groups and read the wrong scales.
+    assert cfg["BLOCK_SIZE_K"] == block_shape[1]

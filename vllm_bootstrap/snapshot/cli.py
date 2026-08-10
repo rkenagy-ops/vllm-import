@@ -5,7 +5,7 @@ import argparse
 
 
 def restore_snapshot(args: argparse.Namespace) -> None:
-    from vllm_cli.snapshot.controller import restore_snapshot as restore
+    from vllm_bootstrap.snapshot.controller import restore_snapshot as restore
 
     restore(args)
 

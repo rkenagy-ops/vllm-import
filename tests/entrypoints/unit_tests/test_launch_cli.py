@@ -4,6 +4,7 @@
 
 import argparse
 import builtins
+import importlib
 import os
 import subprocess
 import sys
@@ -118,6 +119,29 @@ def test_launch_registered_in_main():
     assert any(s.name == "launch" for s in subcmds)
 
 
+def test_vllm_entry_point_uses_bundled_bootstrap_package():
+    from setuptools import find_packages
+    from setuptools.config.pyprojecttoml import read_configuration
+
+    repository_root = Path(__file__).parents[3]
+    configuration = read_configuration(repository_root / "pyproject.toml", expand=False)
+    entry_point = configuration["project"]["scripts"]["vllm"]
+    assert entry_point == "vllm_bootstrap.main:main"
+
+    package_find = configuration["tool"]["setuptools"]["packages"]["find"]
+    packages = find_packages(
+        where=repository_root / package_find["where"][0],
+        include=package_find["include"],
+    )
+    assert "vllm_bootstrap" in packages
+    assert "vllm_cli" not in packages
+    entry_point_module = importlib.import_module(entry_point.partition(":")[0])
+    assert entry_point_module.__file__ is not None
+    assert Path(entry_point_module.__file__).resolve() == (
+        repository_root / "vllm_bootstrap" / "main.py"
+    )
+
+
 def parse_snapshot(*argv: str):
     parser = FlexibleArgumentParser()
     subparsers = parser.add_subparsers(dest="subparser", required=True)
@@ -127,10 +151,10 @@ def parse_snapshot(*argv: str):
 
 def test_snapshot_restore_dispatches_without_runtime_imports(monkeypatch):
     dispatched: list[list[str]] = []
-    snapshot_module = types.ModuleType("vllm_cli.snapshot")
+    snapshot_module = types.ModuleType("vllm_bootstrap.snapshot")
     snapshot_module.capture_snapshot_environment = lambda _env: None  # type: ignore[attr-defined]
     snapshot_module.main = lambda argv: dispatched.append(argv)  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "vllm_cli.snapshot", snapshot_module)
+    monkeypatch.setitem(sys.modules, "vllm_bootstrap.snapshot", snapshot_module)
 
     real_import = builtins.__import__
 
@@ -141,7 +165,7 @@ def test_snapshot_restore_dispatches_without_runtime_imports(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", reject_runtime_import)
 
-    from vllm_cli.main import main
+    from vllm_bootstrap.main import main
 
     main(["snapshot", "restore", "/tmp/qwen-snapshot"])
 
@@ -156,7 +180,7 @@ def test_non_snapshot_commands_use_the_existing_vllm_cli(monkeypatch):
 
     monkeypatch.setattr("vllm.entrypoints.cli.main.main", fake_vllm_main)
 
-    from vllm_cli.main import main
+    from vllm_bootstrap.main import main
 
     main(["serve", "Qwen/Qwen3-0.6B"])
 
@@ -166,7 +190,7 @@ def test_non_snapshot_commands_use_the_existing_vllm_cli(monkeypatch):
 
 
 def test_snapshot_environment_is_captured_before_runtime_imports(monkeypatch):
-    from vllm_cli.snapshot import (
+    from vllm_bootstrap.snapshot import (
         capture_snapshot_environment,
         snapshot_environment,
     )
@@ -180,7 +204,7 @@ def test_snapshot_environment_is_captured_before_runtime_imports(monkeypatch):
 
     monkeypatch.setattr("vllm.entrypoints.cli.main.main", fake_vllm_main)
 
-    from vllm_cli.main import main
+    from vllm_bootstrap.main import main
 
     try:
         main(["snapshot", "create", "Qwen/Qwen3-0.6B"])
@@ -192,7 +216,7 @@ def test_snapshot_environment_is_captured_before_runtime_imports(monkeypatch):
 
 
 def test_snapshot_restore_parser_stays_lightweight(monkeypatch, tmp_path: Path):
-    from vllm_cli.snapshot import cli
+    from vllm_bootstrap.snapshot import cli
 
     restored: list[argparse.Namespace] = []
     monkeypatch.setattr(cli, "restore_snapshot", restored.append)

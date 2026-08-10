@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
-from vllm_cli.snapshot.types import Oracle
+from vllm_bootstrap.snapshot.types import Oracle
 
 EngineT = TypeVar("EngineT")
 

@@ -28,7 +28,7 @@ from vllm.snapshot.server import (
     wait_for_release_marker,
     write_ready_atomic,
 )
-from vllm_cli.snapshot.controller import (
+from vllm_bootstrap.snapshot.controller import (
     LocalSnapshotTools,
     ProcessInventory,
     SnapshotCreateError,
@@ -38,7 +38,7 @@ from vllm_cli.snapshot.controller import (
     create_snapshot,
     restore_snapshot,
 )
-from vllm_cli.snapshot.manifest import (
+from vllm_bootstrap.snapshot.manifest import (
     SnapshotCompatibilityError,
     SnapshotManifest,
     SocketIdentity,

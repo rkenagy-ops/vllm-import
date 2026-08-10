@@ -4,7 +4,7 @@
 import os
 from collections.abc import Mapping
 
-from vllm_cli.snapshot.cli import main
+from vllm_bootstrap.snapshot.cli import main
 
 _invocation_environment: dict[str, str] | None = None
 

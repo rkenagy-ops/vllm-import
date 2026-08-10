@@ -24,8 +24,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
-from vllm_cli.snapshot import snapshot_environment
-from vllm_cli.snapshot.manifest import (
+from vllm_bootstrap.snapshot import snapshot_environment
+from vllm_bootstrap.snapshot.manifest import (
     SnapshotCompatibilityError,
     SnapshotManifest,
     SocketIdentity,
@@ -33,7 +33,7 @@ from vllm_cli.snapshot.manifest import (
     validate_identity,
     write_manifest_atomic,
 )
-from vllm_cli.snapshot.types import Oracle
+from vllm_bootstrap.snapshot.types import Oracle
 
 
 class SnapshotCreateError(RuntimeError):
@@ -240,7 +240,7 @@ def restore_snapshot(
     artifact = Path(args.snapshot_dir).absolute()
     toolset = tools or LocalSnapshotTools()
     toolset.preflight("restore", artifact)
-    from vllm_cli.snapshot.manifest import read_manifest
+    from vllm_bootstrap.snapshot.manifest import read_manifest
 
     manifest = read_manifest(artifact)
     if not manifest.complete:

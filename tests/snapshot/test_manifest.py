@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from vllm_cli.snapshot.manifest import (
+from vllm_bootstrap.snapshot.manifest import (
     SnapshotCompatibilityError,
     SnapshotManifest,
     SnapshotSecurityError,

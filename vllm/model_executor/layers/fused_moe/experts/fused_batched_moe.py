@@ -423,9 +423,9 @@ def batched_triton_kernel(
     )
 
 
-# Above this many rows per expert, a per-expert GEMM is large enough that the
-# shared whole-GEMM tiles win; below it they leave the device under-occupied.
-_BATCHED_ROWS_PER_EXPERT_THRESHOLD = 64
+# A batched per-expert GEMM never has more than this many rows, so the M tile
+# gains nothing above it while the wider accumulator costs registers.
+_BATCHED_MAX_BLOCK_M = 64
 
 
 def get_default_batched_config(
@@ -444,18 +444,21 @@ def get_default_batched_config(
     """
     config = get_default_config(max_num_tokens, E, N, K, top_k, dtype, block_shape)
 
-    rows_per_expert = max(
-        1, min(max_num_tokens, triton.cdiv(max_num_tokens * top_k, max(E, 1)))
-    )
-    if rows_per_expert >= _BATCHED_ROWS_PER_EXPERT_THRESHOLD:
-        return config
-
     # A config without num_warps came from a path that pins its own tiles
     # (batch-invariant mode, wna16); leave those alone.
     if "num_warps" not in config:
         return config
 
-    config["BLOCK_SIZE_M"] = min(max(triton.next_power_of_2(rows_per_expert), 8), 64)
+    rows_per_expert = max(
+        1, min(max_num_tokens, triton.cdiv(max_num_tokens * top_k, max(E, 1)))
+    )
+    # Only ever shrink: get_default_config already picks a small M tile for the
+    # shapes it considers latency-bound, and widening it there would regress.
+    config["BLOCK_SIZE_M"] = min(
+        max(triton.next_power_of_2(rows_per_expert), 8),
+        _BATCHED_MAX_BLOCK_M,
+        config["BLOCK_SIZE_M"],
+    )
     # Quantized paths tie the N/K tiles to the scale-group shape.
     if block_shape is None:
         config["BLOCK_SIZE_N"] = 32

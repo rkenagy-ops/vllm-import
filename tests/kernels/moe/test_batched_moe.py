@@ -553,15 +553,34 @@ def test_batched_default_config_shrinks_m_tile_when_experts_are_thin():
     assert cfg["BLOCK_SIZE_K"] == 32
 
 
-def test_batched_default_config_defers_to_shared_config_when_experts_are_full():
+def test_batched_default_config_caps_m_tile_when_experts_are_full():
+    from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
+        _BATCHED_MAX_BLOCK_M,
+        get_default_batched_config,
+    )
+    from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
+
+    # 3072 * 6 / 64 = 288 rows per expert. A per-expert GEMM is still bounded by
+    # max_num_tokens, so the shared config's M=128 tile is half-empty here.
+    args = (3072, 64, 1408, 2048, 6, None)
+    base = get_default_config(*args)
+    cfg = get_default_batched_config(*args)
+    assert base["BLOCK_SIZE_M"] > _BATCHED_MAX_BLOCK_M
+    assert cfg["BLOCK_SIZE_M"] == _BATCHED_MAX_BLOCK_M
+
+
+def test_batched_default_config_never_widens_the_m_tile():
     from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
         get_default_batched_config,
     )
     from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
 
-    # 3072 * 6 / 64 = 288 rows per expert, several full tiles.
-    args = (3072, 64, 1408, 2048, 6, None)
-    assert get_default_batched_config(*args) == get_default_config(*args)
+    # E <= top_k makes rows_per_expert == max_num_tokens, so an unclamped tile
+    # would exceed the shared config's deliberately small latency-bound M.
+    for args in ((32, 1, 1408, 2048, 1, None), (64, 2, 1408, 2048, 2, None)):
+        base = get_default_config(*args)
+        cfg = get_default_batched_config(*args)
+        assert cfg["BLOCK_SIZE_M"] <= base["BLOCK_SIZE_M"]
 
 
 def test_batched_default_config_keeps_blockwise_quant_k_tile():

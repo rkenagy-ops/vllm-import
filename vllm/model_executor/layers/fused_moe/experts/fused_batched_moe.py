@@ -439,8 +439,8 @@ def get_default_batched_config(
 ) -> dict[str, int]:
     """Tile sizes for the E per-expert GEMMs of the expert-batched layout.
 
-    get_default_config assumes one GEMM over all M rows, so it over-sizes tiles
-    when each expert only holds a slice of the batch.
+    get_default_config assumes one GEMM over all M rows, so above M=512 it picks
+    a 128-row tile that no per-expert GEMM can fill.
     """
     config = get_default_config(max_num_tokens, E, N, K, top_k, dtype, block_shape)
 
@@ -449,23 +449,15 @@ def get_default_batched_config(
     if "num_warps" not in config:
         return config
 
-    rows_per_expert = max(
-        1, min(max_num_tokens, triton.cdiv(max_num_tokens * top_k, max(E, 1)))
-    )
     # Only ever shrink: get_default_config already picks a small M tile for the
     # shapes it considers latency-bound, and widening it there would regress.
-    config["BLOCK_SIZE_M"] = min(
-        max(triton.next_power_of_2(rows_per_expert), 8),
-        _BATCHED_MAX_BLOCK_M,
-        config["BLOCK_SIZE_M"],
-    )
-    # Quantized paths tie the N/K tiles to the scale-group shape.
-    if block_shape is None:
+    config["BLOCK_SIZE_M"] = min(config["BLOCK_SIZE_M"], _BATCHED_MAX_BLOCK_M)
+
+    # Narrower N/K tiles measured 1.24x on Xe on top of the M cap, but that is a
+    # per-architecture tile choice; other platforms keep the shared config's.
+    if block_shape is None and current_platform.is_xpu():
         config["BLOCK_SIZE_N"] = 32
         config["BLOCK_SIZE_K"] = 32
-        config["GROUP_SIZE_M"] = 1
-        config["num_warps"] = 4
-        config["num_stages"] = 3
     return config
 
 

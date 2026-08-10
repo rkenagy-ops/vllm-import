@@ -537,31 +537,16 @@ def test_batched_triton_backend_mapping():
     assert map_unquantized_backend("triton") == UnquantizedMoeBackend.TRITON
 
 
-# get_default_batched_config: tiles sized from per-expert rows, not total rows
-def test_batched_default_config_shrinks_m_tile_when_experts_are_thin():
-    from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
-        get_default_batched_config,
-    )
-    from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
-
-    # 512 * 6 / 64 = 48 rows per expert, under one 64-row tile.
-    base = get_default_config(512, 64, 1408, 2048, 6, None)
-    cfg = get_default_batched_config(512, 64, 1408, 2048, 6, None)
-    assert cfg["BLOCK_SIZE_M"] <= base["BLOCK_SIZE_M"]
-    assert cfg["BLOCK_SIZE_M"] == 64
-    assert cfg["BLOCK_SIZE_N"] == 32
-    assert cfg["BLOCK_SIZE_K"] == 32
-
-
-def test_batched_default_config_caps_m_tile_when_experts_are_full():
+# get_default_batched_config: the M tile is bounded by per-expert rows
+def test_batched_default_config_caps_m_tile_above_the_shared_threshold():
     from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
         _BATCHED_MAX_BLOCK_M,
         get_default_batched_config,
     )
     from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
 
-    # 3072 * 6 / 64 = 288 rows per expert. A per-expert GEMM is still bounded by
-    # max_num_tokens, so the shared config's M=128 tile is half-empty here.
+    # M > 512 makes get_default_config pick a 128-row tile, which no per-expert
+    # GEMM can fill; the 128x128 fp32 accumulator then costs registers for free.
     args = (3072, 64, 1408, 2048, 6, None)
     base = get_default_config(*args)
     cfg = get_default_batched_config(*args)
@@ -575,12 +560,32 @@ def test_batched_default_config_never_widens_the_m_tile():
     )
     from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
 
-    # E <= top_k makes rows_per_expert == max_num_tokens, so an unclamped tile
-    # would exceed the shared config's deliberately small latency-bound M.
-    for args in ((32, 1, 1408, 2048, 1, None), (64, 2, 1408, 2048, 2, None)):
+    # Below the threshold the shared config already picks a latency-bound M tile;
+    # widening it there would regress, so the cap must only ever shrink.
+    for args in (
+        (32, 1, 1408, 2048, 1, None),
+        (64, 2, 1408, 2048, 2, None),
+        (512, 64, 1408, 2048, 6, None),
+    ):
         base = get_default_config(*args)
         cfg = get_default_batched_config(*args)
         assert cfg["BLOCK_SIZE_M"] <= base["BLOCK_SIZE_M"]
+
+
+def test_batched_default_config_keeps_shared_tiles_off_xpu():
+    from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
+        get_default_batched_config,
+    )
+    from vllm.model_executor.layers.fused_moe.fused_moe import get_default_config
+    from vllm.platforms import current_platform
+
+    # The narrow N/K tiles are an Xe measurement; elsewhere BLOCK_SIZE_M is the
+    # only field this may touch, which keeps ROCm's num_stages guard intact.
+    args = (3072, 64, 1408, 2048, 6, None)
+    base = get_default_config(*args)
+    cfg = get_default_batched_config(*args)
+    changed = {k for k in base if base[k] != cfg.get(k)}
+    assert changed == {"BLOCK_SIZE_M"} or current_platform.is_xpu()
 
 
 def test_batched_default_config_keeps_blockwise_quant_k_tile():

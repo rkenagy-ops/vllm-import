@@ -1327,7 +1327,8 @@ def wait_for_engine_startup(
                 if proc.exitcode is not None
                 or any(event_fd == fd for event_fd, _ in events)
             }
-            elapsed = f"(startup had been in progress for {time.monotonic() - wait_start:.0f}s)"
+            elapsed_s = time.monotonic() - wait_start
+            elapsed = f"(startup had been in progress for {elapsed_s:.0f}s)"
             if failed_frontend_procs and core_msg.endswith("{}"):
                 raise RuntimeError(
                     "Frontend process failed during engine core initialization. "

@@ -190,6 +190,7 @@ def build_app(
     args: Namespace,
     supported_tasks: tuple["SupportedTask", ...] | None = None,
     model_config: ModelConfig | None = None,
+    snapshot_control_path: str | None = None,
 ) -> FastAPI:
     if supported_tasks is None:
         warnings.warn(
@@ -210,6 +211,30 @@ def build_app(
     else:
         app = FastAPI(lifespan=lifespan)
     app.state.args = args
+
+    if args.enable_engine_snapshot:
+        from vllm.snapshot.middleware import (
+            EngineSnapshotGate,
+            EngineSnapshotMiddleware,
+            snapshot_control_error_handler,
+        )
+        from vllm.snapshot.protocol import (
+            SnapshotControlClient,
+            SnapshotControlError,
+        )
+
+        control_path = (
+            snapshot_control_path
+            if snapshot_control_path is not None
+            else args.engine_snapshot_control_socket
+        )
+        app.state.engine_snapshot_client = SnapshotControlClient(control_path)
+        app.state.engine_snapshot_gate = EngineSnapshotGate()
+        app.add_middleware(
+            EngineSnapshotMiddleware,
+            gate=app.state.engine_snapshot_gate,
+        )
+        app.exception_handler(SnapshotControlError)(snapshot_control_error_handler)
 
     from vllm.entrypoints.serve import register_vllm_serve_api_routers
 
@@ -660,6 +685,7 @@ async def build_and_serve(
     listen_address: str,
     sock: socket.socket,
     args: Namespace,
+    snapshot_control_path: str | None = None,
     **uvicorn_kwargs,
 ) -> asyncio.Task:
     """Build FastAPI app, initialize state, and start serving.
@@ -676,9 +702,13 @@ async def build_and_serve(
     model_config = engine_client.model_config
 
     logger.info("Supported tasks: %s", supported_tasks)
-    app = build_app(args, supported_tasks, model_config)
+    app = build_app(
+        args,
+        supported_tasks,
+        model_config,
+        snapshot_control_path=snapshot_control_path,
+    )
     await init_app_state(engine_client, app.state, args, supported_tasks)
-
     logger.info("Starting vLLM server on %s", listen_address)
 
     return await serve_http(
@@ -779,8 +809,16 @@ async def run_server_worker(
         args,
         client_config=client_config,
     ) as engine_client:
+        snapshot_control_path = (
+            client_config.get("snapshot_control_path") if client_config else None
+        )
         shutdown_task = await build_and_serve(
-            engine_client, listen_address, sock, args, **uvicorn_kwargs
+            engine_client,
+            listen_address,
+            sock,
+            args,
+            snapshot_control_path=snapshot_control_path,
+            **uvicorn_kwargs,
         )
     # NB: Await server shutdown only after the backend context is exited
     try:

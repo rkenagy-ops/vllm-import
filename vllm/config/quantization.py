@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
+    kMxfp8Static,
     kNvfp4Static,
 )
 
@@ -33,6 +34,16 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Dynamic,
     "mxfp4": kMxfp4Dynamic,
     "int8_per_channel_static": kInt8StaticChannelSym,
+}
+
+# Ambiguous format names select the appropriate dynamic/static behavior
+# for either activation (dynamic) or weight (static).
+# Explicit ``*_static`` and ``*_dynamic`` names above retain
+# their field-independent meanings.
+# TODO: possibly deprecate the ``*_static`` and ``*_dynamic`` variants.
+_WEIGHT_QUANT_KEY_NAMES: dict[str, QuantKey] = {
+    "mxfp8": kMxfp8Static,
+    "mxfp4": kMxfp4Static,
 }
 
 
@@ -129,8 +140,17 @@ class QuantizationConfigArgs:
     @field_validator("linear", "moe", mode="before")
     @classmethod
     def _coerce_spec(cls, v: Any, info: ValidationInfo) -> Any:
+        # e.g. `--quantization-config.moe '{"weight": "mxfp4", "activation": null}'`
+        if isinstance(v, dict):
+            weight = v.get("weight")
+            if isinstance(weight, str) and weight in _WEIGHT_QUANT_KEY_NAMES:
+                return {**v, "weight": _WEIGHT_QUANT_KEY_NAMES[weight]}
+            return v
+
         if not isinstance(v, str):
             return v
+
+        # e.g. `--quantization-config.moe mxfp4`
         field_name = info.field_name
         assert field_name is not None
         if v in _ONLINE_SHORTHANDS:
@@ -161,8 +181,8 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
         moe=QuantSpec(weight=kFp8StaticChannelSym),
     ),
     "mxfp8": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kMxfp8Dynamic),
-        moe=QuantSpec(weight=kMxfp8Dynamic),
+        linear=QuantSpec(weight=kMxfp8Static),
+        moe=QuantSpec(weight=kMxfp8Static),
     ),
     "mxfp4": QuantizationConfigArgs(
         linear=QuantSpec(weight=kMxfp4Static),

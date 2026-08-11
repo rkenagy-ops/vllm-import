@@ -13,20 +13,24 @@ from vllm.config.quantization import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
-    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
     kInt8StaticChannelSym,
+    kMxfp4Dynamic,
+    kMxfp4Static,
     kMxfp8Dynamic,
+    kMxfp8Static,
 )
 
 # ---- QuantSpec ------------------------------------------------------------
 
 
-def test_quant_spec_resolves_string_to_quant_key():
-    spec = QuantSpec(weight="mxfp8", activation="fp8_per_token")
-    assert spec.weight == kMxfp8Dynamic
-    assert spec.activation == kFp8DynamicTokenSym
+def test_args_resolve_ambiguous_strings_by_field():
+    args = QuantizationConfigArgs(moe={"weight": "mxfp8", "activation": "mxfp8"})
+    assert args.moe == QuantSpec(weight=kMxfp8Static, activation=kMxfp8Dynamic)
+
+    args = QuantizationConfigArgs(moe={"weight": "mxfp4", "activation": "mxfp4"})
+    assert args.moe == QuantSpec(weight=kMxfp4Static, activation=kMxfp4Dynamic)
 
 
 def test_quant_spec_accepts_quant_key_directly():
@@ -141,8 +145,8 @@ def test_quant_key_names_round_trip():
     # Every advertised name should round-trip through QuantSpec without error
     # and produce the same QuantKey it maps to.
     for name, expected in QUANT_KEY_NAMES.items():
-        assert QuantSpec(weight=name).weight == expected, name
         assert QuantSpec(activation=name).activation == expected, name
+        assert QuantSpec(weight=name).weight == expected, name
 
 
 def test_static_block_weight_paired_with_dynamic_block_activation():

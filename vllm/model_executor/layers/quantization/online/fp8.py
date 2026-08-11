@@ -32,6 +32,10 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
+from vllm.model_executor.layers.quantization.online.utils import (
+    get_linear_activation_quant_key,
+    get_moe_activation_quant_key,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     amax_for_moe_weight_quant,
@@ -40,14 +44,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
-    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     weight_amax,
-)
-from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
-    cutlass_fp8_supported,
 )
 from vllm.model_executor.model_loader.reload.layerwise import (
     initialize_online_processing,
@@ -167,11 +167,7 @@ class Fp8PerTensorOnlineLinearMethod(_Fp8OnlineLinearBase):
         self.use_marlin = False
         self.marlin_input_dtype = None
         self.weight_quant_key = kFp8StaticTensorSym
-        # Use per-token quantization for better perf if dynamic and cutlass
-        if cutlass_fp8_supported():
-            self.activation_quant_key = kFp8DynamicTokenSym
-        else:
-            self.activation_quant_key = kFp8DynamicTensorSym
+        self.activation_quant_key = get_linear_activation_quant_key("fp8_per_tensor")
 
     def create_weights(
         self,
@@ -263,10 +259,7 @@ class Fp8PerBlockOnlineLinearMethod(_Fp8OnlineLinearBase):
     def __init__(self):
         super().__init__()
         self.weight_block_size = [128, 128]
-        self.activation_quant_key = create_fp8_quant_key(
-            static=False,
-            group_shape=GroupShape(1, self.weight_block_size[0]),
-        )
+        self.activation_quant_key = get_linear_activation_quant_key("fp8_per_block")
         self.weight_quant_key = create_fp8_quant_key(
             static=True, group_shape=GroupShape(*self.weight_block_size)
         )
@@ -345,7 +338,10 @@ class Fp8PtpcOnlineLinearMethod(_Fp8OnlineLinearBase):
     """
 
     weight_quant_key = kFp8StaticChannelSym
-    activation_quant_key = kFp8DynamicTokenSym
+
+    def __init__(self):
+        super().__init__()
+        self.activation_quant_key = get_linear_activation_quant_key("fp8_per_channel")
 
     def create_weights(
         self,
@@ -457,12 +453,15 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
 
         # Subclasses may pass explicit kernel keys (PTPC needs channelwise +
         # per-token).
-        if weight_key is None or activation_key is None:
+        if weight_key is None:
             if self.block_quant:
                 weight_key = kFp8Static128BlockSym
-                activation_key = kFp8Dynamic128Sym
             else:
                 weight_key = kFp8StaticTensorSym
+        if activation_key is None:
+            if self.block_quant:
+                activation_key = kFp8Dynamic128Sym
+            else:
                 activation_key = kFp8DynamicTensorSym
 
         # Select Fp8 MoE backend
@@ -560,6 +559,7 @@ class Fp8PerTensorOnlineMoEMethod(_Fp8OnlineMoEBase):
         super().__init__(
             weight_block_size=None,
             layer=layer,
+            activation_key=get_moe_activation_quant_key("fp8_per_tensor"),
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
@@ -617,6 +617,7 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
         super().__init__(
             weight_block_size=[128, 128],
             layer=layer,
+            activation_key=get_moe_activation_quant_key("fp8_per_block"),
         )
 
     def maybe_roundup_sizes(
@@ -724,7 +725,7 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
             weight_block_size=None,
             layer=layer,
             weight_key=kFp8StaticChannelSym,
-            activation_key=kFp8DynamicTokenSym,
+            activation_key=get_moe_activation_quant_key("fp8_per_channel"),
             allow_vllm_cutlass=True,
         )
         # Reject backends whose make_fp8_moe_quant_config branch silently

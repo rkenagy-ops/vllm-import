@@ -21,9 +21,11 @@ from vllm.model_executor.layers.fused_moe.oracle.int8 import (
 from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
+from vllm.model_executor.layers.quantization.online.utils import (
+    get_moe_activation_quant_key,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     amax_for_moe_weight_quant,
-    kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
     weight_amax,
 )
@@ -44,7 +46,7 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
         self.int8_backend, self.experts_cls = select_int8_moe_backend(
             config=self.moe,
             weight_key=kInt8StaticChannelSym,
-            activation_key=kInt8DynamicTokenSym,
+            activation_key=get_moe_activation_quant_key("int8_per_channel_weight_only"),
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:

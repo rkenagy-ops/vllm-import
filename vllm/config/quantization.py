@@ -15,10 +15,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
+    kNvfp4Dynamic,
     kNvfp4Static,
 )
 
@@ -66,8 +68,8 @@ QuantKeyField = Annotated[
 class QuantSpec:
     """Quantization spec for one layer kind (linear or MoE).
 
-    `None` on either side means the method class falls back to its own default
-    (typically inherited from the checkpoint, or unquantized for online).
+    `None` on either side means the quantization implementation chooses its
+    default, typically inherited from the checkpoint.
     """
 
     weight: QuantKeyField = None
@@ -115,35 +117,56 @@ class QuantizationConfigArgs:
 # QuantizationConfigArgs; activation overrides go through quantization_config.
 _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     "fp8_per_tensor": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kFp8StaticTensorSym),
-        moe=QuantSpec(weight=kFp8StaticTensorSym),
+        linear=QuantSpec(
+            weight=kFp8StaticTensorSym,
+            activation=kFp8DynamicTensorSym,
+        ),
+        moe=QuantSpec(
+            weight=kFp8StaticTensorSym,
+            activation=kFp8DynamicTensorSym,
+        ),
     ),
     "fp8_per_block": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kFp8Static128BlockSym),
-        moe=QuantSpec(weight=kFp8Static128BlockSym),
+        linear=QuantSpec(
+            weight=kFp8Static128BlockSym,
+            activation=kFp8Dynamic128Sym,
+        ),
+        moe=QuantSpec(
+            weight=kFp8Static128BlockSym,
+            activation=kFp8Dynamic128Sym,
+        ),
     ),
     # Per-output-channel weight scale + dynamic per-token activation.
     # Same shape as llmcompressor's FP8_DYNAMIC recipe.
     "fp8_per_channel": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kFp8StaticChannelSym),
-        moe=QuantSpec(weight=kFp8StaticChannelSym),
+        linear=QuantSpec(
+            weight=kFp8StaticChannelSym,
+            activation=kFp8DynamicTokenSym,
+        ),
+        moe=QuantSpec(
+            weight=kFp8StaticChannelSym,
+            activation=kFp8DynamicTokenSym,
+        ),
     ),
     "mxfp8": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kMxfp8Dynamic),
-        moe=QuantSpec(weight=kMxfp8Dynamic),
+        linear=QuantSpec(weight=kMxfp8Dynamic, activation=kMxfp8Dynamic),
+        moe=QuantSpec(weight=kMxfp8Dynamic, activation=kMxfp8Dynamic),
     ),
     "mxfp4": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kMxfp4Static),
-        moe=QuantSpec(weight=kMxfp4Static),
+        linear=QuantSpec(weight=kMxfp4Static, activation=kMxfp4Dynamic),
+        moe=QuantSpec(weight=kMxfp4Static, activation=kMxfp4Dynamic),
     ),
     # INT8 weight-only on MoE; linear stays unquantized (no `linear` field).
     "int8_per_channel_weight_only": QuantizationConfigArgs(
-        moe=QuantSpec(weight=kInt8StaticChannelSym),
+        moe=QuantSpec(
+            weight=kInt8StaticChannelSym,
+            activation=kInt8DynamicTokenSym,
+        ),
     ),
     # Online NVFP4 on MoE with per-token dynamic activation scales (Blackwell +
     # FlashInfer TRTLLM only); linear stays unquantized (no `linear` field).
     "nvfp4_per_token": QuantizationConfigArgs(
-        moe=QuantSpec(weight=kNvfp4Static),
+        moe=QuantSpec(weight=kNvfp4Static, activation=kNvfp4Dynamic),
     ),
 }
 
@@ -187,8 +210,21 @@ def resolve_quantization_config(
     if base is None:
         return quantization_config
 
+    def merge_spec(
+        base_spec: QuantSpec | None,
+        override_spec: QuantSpec | None,
+    ) -> QuantSpec | None:
+        if override_spec is None:
+            return base_spec
+        if base_spec is None:
+            return override_spec
+        return QuantSpec(
+            weight=override_spec.weight or base_spec.weight,
+            activation=override_spec.activation or base_spec.activation,
+        )
+
     return QuantizationConfigArgs(
-        linear=quantization_config.linear or base.linear,
-        moe=quantization_config.moe or base.moe,
+        linear=merge_spec(base.linear, quantization_config.linear),
+        moe=merge_spec(base.moe, quantization_config.moe),
         ignore=quantization_config.ignore or base.ignore,
     )

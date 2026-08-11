@@ -26,6 +26,10 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
 from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
+from vllm.model_executor.layers.quantization.online.utils import (
+    get_linear_activation_quant_key,
+    get_moe_activation_quant_key,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     mxfp8_e4m3_quantize,
@@ -42,7 +46,10 @@ class Mxfp8OnlineLinearMethod(_Fp8OnlineLinearBase):
 
     def __init__(self):
         super().__init__()
-        self.kernel = init_mxfp8_linear_kernel()
+        self.activation_quant_key = get_linear_activation_quant_key("mxfp8")
+        self.kernel = init_mxfp8_linear_kernel(
+            activation_quant_key=self.activation_quant_key
+        )
 
     def create_weights(
         self,
@@ -105,7 +112,10 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
         self.weight_block_size: list[int] = [1, MXFP8_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
 
-        self.fp8_backend, self.experts_cls = select_mxfp8_moe_backend(config=self.moe)
+        self.fp8_backend, self.experts_cls = select_mxfp8_moe_backend(
+            config=self.moe,
+            activation_key=get_moe_activation_quant_key("mxfp8"),
+        )
 
     def create_weights(
         self,

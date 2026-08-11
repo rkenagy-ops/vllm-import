@@ -363,6 +363,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         prefix: str = "",
         gqa_interleaved_layout=False,
         reduce_results: bool = True,
+        use_bf16_semantics: bool = False,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
 
@@ -374,6 +375,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.key_dim = self.head_k_dim * self.num_k_heads
         self.value_dim = self.head_v_dim * self.num_v_heads
         self.gqa_interleaved_layout = gqa_interleaved_layout
+        self.use_bf16_semantics = use_bf16_semantics
         if current_platform.is_xpu():
             self._forward_method = self.forward_xpu
         elif current_platform.is_cpu():
@@ -1044,6 +1046,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             head_v_dim=self.head_v_dim,
             apply_l2norm=True,
             output_g_exp=False,
+            use_bf16_semantics=self.use_bf16_semantics,
         )
         q = q.unsqueeze(0)
         k = k.unsqueeze(0)
@@ -1359,6 +1362,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_v_dim=self.head_v_dim,
                 apply_l2norm=True,
                 output_g_exp=False,
+                use_bf16_semantics=self.use_bf16_semantics,
             )
             query_non_spec = query_non_spec.unsqueeze(0)
             key_non_spec = key_non_spec.unsqueeze(0)
@@ -1394,6 +1398,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state_indices=spec_state_indices_tensor,
                     num_accepted_tokens=num_accepted_tokens,
                     use_qk_l2norm_in_kernel=True,
+                    use_bf16_semantics=self.use_bf16_semantics,
                 )
             )
         else:
@@ -1419,6 +1424,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ],
                 ssm_state_indices=non_spec_state_indices_tensor,
                 use_qk_l2norm_in_kernel=True,
+                use_bf16_semantics=self.use_bf16_semantics,
             )
         else:
             core_attn_out_decode = None
@@ -1478,6 +1484,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ],
                     ssm_state_indices=non_spec_state_indices_tensor,
                     use_qk_l2norm_in_kernel=True,
+                    use_bf16_semantics=self.use_bf16_semantics,
                 )
             )
         else:
@@ -1615,6 +1622,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             out=out_buf,
             ssm_state_indices=non_spec_state_indices_tensor[:num_actual_tokens],  # type: ignore[index]
             use_qk_l2norm_in_kernel=True,
+            use_bf16_semantics=self.use_bf16_semantics,
         )
         return
 

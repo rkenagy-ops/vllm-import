@@ -47,6 +47,7 @@ def _fused_post_conv_kernel(
     APPLY_L2NORM: tl.constexpr,
     L2NORM_EPS: tl.constexpr,
     OUTPUT_G_EXP: tl.constexpr,
+    USE_BF16_SEMANTICS: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BK: tl.constexpr,
@@ -75,26 +76,48 @@ def _fused_post_conv_kernel(
 
         # Load Q features: mixed_qkv[t, i_h*K + k]
         q_offsets = offs_t[:, None] * stride_x_tok + i_h * K + offs_k[None, :]
-        q_f32 = tl.load(mixed_qkv_ptr + q_offsets, mask=mask_2d, other=0).to(tl.float32)
+        q_vals = tl.load(mixed_qkv_ptr + q_offsets, mask=mask_2d, other=0)
 
         # Load K features: mixed_qkv[t, HK + i_h*K + k]
         k_offsets = offs_t[:, None] * stride_x_tok + HK + i_h * K + offs_k[None, :]
-        k_f32 = tl.load(mixed_qkv_ptr + k_offsets, mask=mask_2d, other=0).to(tl.float32)
+        k_vals = tl.load(mixed_qkv_ptr + k_offsets, mask=mask_2d, other=0)
 
         if APPLY_L2NORM:
-            q_sq_sum = tl.sum(q_f32 * q_f32, axis=1)  # [BLOCK_T]
-            q_inv = 1.0 / tl.sqrt(q_sq_sum + L2NORM_EPS)
-            q_f32 = q_f32 * q_inv[:, None]
+            if USE_BF16_SEMANTICS:
+                input_dtype: tl.constexpr = mixed_qkv_ptr.dtype.element_ty
+                q_f32 = q_vals.to(tl.float32)
+                q_sq = (q_f32 * q_f32).to(input_dtype).to(tl.float32)
+                q_sq_sum = tl.sum(q_sq, axis=1).to(input_dtype)
+                q_norm_sq = (q_sq_sum.to(tl.float32) + L2NORM_EPS).to(
+                    input_dtype
+                )
+                q_inv = tl.rsqrt(q_norm_sq.to(tl.float32)).to(input_dtype)
+                q_vals = (q_f32 * q_inv[:, None].to(tl.float32)).to(input_dtype)
 
-            k_sq_sum = tl.sum(k_f32 * k_f32, axis=1)
-            k_inv = 1.0 / tl.sqrt(k_sq_sum + L2NORM_EPS)
-            k_f32 = k_f32 * k_inv[:, None]
+                k_f32 = k_vals.to(tl.float32)
+                k_sq = (k_f32 * k_f32).to(input_dtype).to(tl.float32)
+                k_sq_sum = tl.sum(k_sq, axis=1).to(input_dtype)
+                k_norm_sq = (k_sq_sum.to(tl.float32) + L2NORM_EPS).to(
+                    input_dtype
+                )
+                k_inv = tl.rsqrt(k_norm_sq.to(tl.float32)).to(input_dtype)
+                k_vals = (k_f32 * k_inv[:, None].to(tl.float32)).to(input_dtype)
+            else:
+                q_vals = q_vals.to(tl.float32)
+                q_sq_sum = tl.sum(q_vals * q_vals, axis=1)  # [BLOCK_T]
+                q_inv = 1.0 / tl.sqrt(q_sq_sum + L2NORM_EPS)
+                q_vals = q_vals * q_inv[:, None]
+
+                k_vals = k_vals.to(tl.float32)
+                k_sq_sum = tl.sum(k_vals * k_vals, axis=1)
+                k_inv = 1.0 / tl.sqrt(k_sq_sum + L2NORM_EPS)
+                k_vals = k_vals * k_inv[:, None]
 
         # Store Q
         q_out = offs_t[:, None] * stride_q_tok + i_h * K + offs_k[None, :]
         tl.store(
             q_ptr + q_out,
-            q_f32.to(q_ptr.dtype.element_ty),
+            q_vals.to(q_ptr.dtype.element_ty),
             mask=mask_2d,
         )
 
@@ -102,7 +125,7 @@ def _fused_post_conv_kernel(
         k_out = offs_t[:, None] * stride_k_tok + i_h * K + offs_k[None, :]
         tl.store(
             k_ptr + k_out,
-            k_f32.to(k_ptr.dtype.element_ty),
+            k_vals.to(k_ptr.dtype.element_ty),
             mask=mask_2d,
         )
     else:
@@ -131,7 +154,7 @@ def _fused_post_conv_kernel(
         a_offsets = offs_t * stride_a_tok + i_hv
         b_offsets = offs_t * stride_b_tok + i_hv
         a_vals = tl.load(a_ptr + a_offsets, mask=mask_t, other=0).to(tl.float32)
-        b_vals = tl.load(b_ptr + b_offsets, mask=mask_t, other=0).to(tl.float32)
+        b_vals = tl.load(b_ptr + b_offsets, mask=mask_t, other=0)
 
         # g = -exp(A_log) * softplus(a + dt_bias)
         x = a_vals + dt_bias_val
@@ -142,7 +165,14 @@ def _fused_post_conv_kernel(
         if OUTPUT_G_EXP:
             g_vals = tl.exp(g_vals)
 
-        beta_vals = tl.sigmoid(b_vals)
+        if USE_BF16_SEMANTICS:
+            beta_vals = (
+                tl.sigmoid(b_vals.to(tl.float32))
+                .to(b_ptr.dtype.element_ty)
+                .to(tl.float32)
+            )
+        else:
+            beta_vals = tl.sigmoid(b_vals.to(tl.float32))
 
         gb_offsets = offs_t * HV + i_hv
         tl.store(g_ptr + gb_offsets, g_vals, mask=mask_t)
@@ -160,6 +190,7 @@ def fused_post_conv_prep(
     head_v_dim: int,
     apply_l2norm: bool = True,
     output_g_exp: bool = False,
+    use_bf16_semantics: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused post-conv1d prep: split + l2norm + gating in one kernel.
 
@@ -174,6 +205,8 @@ def fused_post_conv_prep(
         head_v_dim: dimension per V head (V)
         apply_l2norm: whether to L2-normalize q and k
         output_g_exp: if True, output exp(g) instead of g (for FlashInfer)
+        use_bf16_semantics: whether BF16 normalization and sigmoid should match
+            input-dtype Transformers semantics
 
     Returns:
         q: [L, H, K] contiguous, optionally l2-normalized
@@ -237,6 +270,7 @@ def fused_post_conv_prep(
         APPLY_L2NORM=apply_l2norm,
         L2NORM_EPS=1e-6,
         OUTPUT_G_EXP=output_g_exp,
+        USE_BF16_SEMANTICS=use_bf16_semantics and dtype == torch.bfloat16,
         SOFTPLUS_THRESHOLD=20.0,
         BLOCK_T=BLOCK_T,
         BK=BK,

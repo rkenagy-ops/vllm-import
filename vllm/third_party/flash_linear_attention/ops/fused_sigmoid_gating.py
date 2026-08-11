@@ -58,6 +58,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
+    USE_BF16_SEMANTICS: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -120,10 +121,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     for i_t in range(0, T):
-        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
-        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+        b_q = tl.load(p_q, mask=mask_k, other=0)
+        b_k = tl.load(p_k, mask=mask_k, other=0)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
-        b_b = tl.load(p_b).to(tl.float32)
+        b_b = tl.load(p_b)
 
         # If the model is loaded in fp16, without the .float() here, A might be -inf
         x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
@@ -133,11 +134,38 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * softplus_x
 
         # compute beta_output = sigmoid(b)
-        b_beta = tl.sigmoid(b_b.to(tl.float32))
+        if USE_BF16_SEMANTICS:
+            b_beta = (
+                tl.sigmoid(b_b.to(tl.float32))
+                .to(b.dtype.element_ty)
+                .to(tl.float32)
+            )
+        else:
+            b_beta = tl.sigmoid(b_b.to(tl.float32))
 
         if USE_QK_L2NORM_IN_KERNEL:
-            b_q = b_q * (tl.rsqrt(tl.sum(b_q * b_q) + 1e-6))
-            b_k = b_k * (tl.rsqrt(tl.sum(b_k * b_k) + 1e-6))
+            if USE_BF16_SEMANTICS:
+                q_dtype: tl.constexpr = q.dtype.element_ty
+                k_dtype: tl.constexpr = k.dtype.element_ty
+                q_f32 = b_q.to(tl.float32)
+                q_sq = (q_f32 * q_f32).to(q_dtype).to(tl.float32)
+                q_sq_sum = tl.sum(q_sq).to(q_dtype)
+                q_norm_sq = (q_sq_sum.to(tl.float32) + 1e-6).to(q_dtype)
+                q_inv = tl.rsqrt(q_norm_sq.to(tl.float32)).to(q_dtype)
+                b_q = (q_f32 * q_inv.to(tl.float32)).to(q_dtype)
+                k_f32 = b_k.to(tl.float32)
+                k_sq = (k_f32 * k_f32).to(k_dtype).to(tl.float32)
+                k_sq_sum = tl.sum(k_sq).to(k_dtype)
+                k_norm_sq = (k_sq_sum.to(tl.float32) + 1e-6).to(k_dtype)
+                k_inv = tl.rsqrt(k_norm_sq.to(tl.float32)).to(k_dtype)
+                b_k = (k_f32 * k_inv.to(tl.float32)).to(k_dtype)
+            else:
+                b_q = b_q.to(tl.float32)
+                b_k = b_k.to(tl.float32)
+                b_q = b_q * (tl.rsqrt(tl.sum(b_q * b_q) + 1e-6))
+                b_k = b_k * (tl.rsqrt(tl.sum(b_k * b_k) + 1e-6))
+        b_q = b_q.to(tl.float32)
+        b_k = b_k.to(tl.float32)
         b_q = b_q * scale
         # [BV, BK]
         if not IS_KDA:
@@ -196,6 +224,7 @@ def fused_sigmoid_gating_delta_rule_update(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
+    use_bf16_semantics: bool = False,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -272,6 +301,7 @@ def fused_sigmoid_gating_delta_rule_update(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
+        USE_BF16_SEMANTICS=use_bf16_semantics and q.dtype == torch.bfloat16,
         num_warps=num_warps,
         num_stages=num_stages,
     )

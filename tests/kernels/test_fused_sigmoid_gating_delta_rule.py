@@ -15,6 +15,76 @@ from vllm.utils.torch_utils import set_random_seed
 DEVICE = current_platform.device_type
 
 
+def _bf16_l2norm(value: torch.Tensor) -> torch.Tensor:
+    inverse_norm = torch.rsqrt((value * value).sum(dim=-1, keepdim=True) + 1e-6)
+    return value * inverse_norm
+
+
+def _relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    actual_f32 = actual.float()
+    expected_f32 = expected.float()
+    return (
+        torch.linalg.vector_norm(actual_f32 - expected_f32)
+        / torch.linalg.vector_norm(expected_f32)
+    ).item()
+
+
+def test_fused_sigmoid_gating_matches_qwen35_bf16_semantics() -> None:
+    """The fused decode update is closer to the input-dtype reference."""
+    torch.set_default_device(DEVICE)
+    set_random_seed(51779)
+    B, T, H, HV, K, V = 4, 1, 2, 4, 128, 32
+
+    q = torch.randn(B, T, H, K, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn(B, T, HV, V, dtype=torch.bfloat16)
+    a = torch.randn(B * T, HV, dtype=torch.bfloat16)
+    b = torch.randn_like(a)
+    A_log = torch.randn(HV, dtype=torch.float32) - 2.0
+    dt_bias = torch.randn(HV, dtype=torch.float32) * 0.1
+    state_indices = torch.arange(1, B + 1, dtype=torch.int32)
+    initial_state = torch.zeros(B + 1, HV, V, K, dtype=torch.bfloat16)
+
+    g = (-A_log.exp() * F.softplus(a.float() + dt_bias)).unsqueeze(1)
+    beta = b.sigmoid().unsqueeze(1)
+    reference_out, reference_state = fused_recurrent_gated_delta_rule(
+        q=_bf16_l2norm(q),
+        k=_bf16_l2norm(k),
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state.clone(),
+        ssm_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=False,
+    )
+
+    results = []
+    for use_bf16_semantics in (True, False):
+        out, state = fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            initial_state=initial_state.clone(),
+            ssm_state_indices=state_indices,
+            use_qk_l2norm_in_kernel=True,
+            use_bf16_semantics=use_bf16_semantics,
+        )
+        results.append(
+            (
+                _relative_l2(out, reference_out),
+                _relative_l2(state[state_indices], reference_state[state_indices]),
+            )
+        )
+
+    bf16_errors, promoted_errors = results
+    assert bf16_errors[0] < promoted_errors[0]
+    assert bf16_errors[1] < promoted_errors[1]
+
+
 @pytest.mark.parametrize("tp_size", [1])
 @pytest.mark.parametrize("num_reqs", [1, 2, 4])
 @pytest.mark.parametrize("num_k_heads", [16])

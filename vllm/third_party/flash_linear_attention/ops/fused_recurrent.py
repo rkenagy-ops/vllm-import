@@ -278,6 +278,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    USE_BF16_SEMANTICS: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -306,13 +307,32 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     q_off = i_h * K + o_k
     k_off = (H * K) + i_h * K + o_k
     v_off = (2 * H * K) + i_hv * V + o_v
-    b_q = tl.load(p_mixed + q_off, mask=mask_k, other=0).to(tl.float32)
-    b_k = tl.load(p_mixed + k_off, mask=mask_k, other=0).to(tl.float32)
+    b_q = tl.load(p_mixed + q_off, mask=mask_k, other=0)
+    b_k = tl.load(p_mixed + k_off, mask=mask_k, other=0)
     b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0).to(tl.float32)
 
     if USE_QK_L2NORM_IN_KERNEL:
-        b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
-        b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+        if USE_BF16_SEMANTICS:
+            input_dtype: tl.constexpr = mixed_qkv.dtype.element_ty
+            q_f32 = b_q.to(tl.float32)
+            q_sq = (q_f32 * q_f32).to(input_dtype).to(tl.float32)
+            q_sq_sum = tl.sum(q_sq).to(input_dtype)
+            q_norm_sq = (q_sq_sum.to(tl.float32) + 1e-6).to(input_dtype)
+            q_inv = tl.rsqrt(q_norm_sq.to(tl.float32)).to(input_dtype)
+            b_q = (q_f32 * q_inv.to(tl.float32)).to(input_dtype)
+            k_f32 = b_k.to(tl.float32)
+            k_sq = (k_f32 * k_f32).to(input_dtype).to(tl.float32)
+            k_sq_sum = tl.sum(k_sq).to(input_dtype)
+            k_norm_sq = (k_sq_sum.to(tl.float32) + 1e-6).to(input_dtype)
+            k_inv = tl.rsqrt(k_norm_sq.to(tl.float32)).to(input_dtype)
+            b_k = (k_f32 * k_inv.to(tl.float32)).to(input_dtype)
+        else:
+            b_q = b_q.to(tl.float32)
+            b_k = b_k.to(tl.float32)
+            b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+            b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+    b_q = b_q.to(tl.float32)
+    b_k = b_k.to(tl.float32)
     b_q = b_q * scale
 
     a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)
@@ -347,6 +367,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
+    use_bf16_semantics: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if mixed_qkv.ndim != 2:
         raise ValueError(
@@ -472,6 +493,9 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        USE_BF16_SEMANTICS=(
+            use_bf16_semantics and mixed_qkv.dtype == torch.bfloat16
+        ),
         num_warps=num_warps,
         num_stages=num_stages,
     )

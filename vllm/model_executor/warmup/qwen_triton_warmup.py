@@ -41,6 +41,7 @@ class _QwenGDNWarmupConfig:
     dt_bias: torch.Tensor
     state_stride_token: int
     state_dtype: torch.dtype
+    use_bf16_semantics: bool
 
     @property
     def conv_dim(self) -> int:
@@ -125,6 +126,7 @@ def _qwen_gdn_warmup_config(
             dt_bias=layer.dt_bias,
             state_stride_token=int(ssm_state.stride(0)),
             state_dtype=ssm_state.dtype,
+            use_bf16_semantics=bool(getattr(layer, "use_bf16_semantics", False)),
         )
 
     if found_layer:
@@ -197,6 +199,7 @@ def _warm_fused_post_conv_kernel(
             config.v,
             apply_l2norm=True,
             output_g_exp=False,
+            use_bf16_semantics=config.use_bf16_semantics,
         )
 
 
@@ -238,6 +241,7 @@ def _warm_fused_sigmoid_gating_delta_rule_update_kernel(
         ssm_state_indices=ssm_state_indices,
         use_qk_l2norm_in_kernel=True,
         is_kda=False,
+        use_bf16_semantics=config.use_bf16_semantics,
     )
 
 

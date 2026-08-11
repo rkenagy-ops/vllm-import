@@ -485,8 +485,8 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
         *,
         weight_block_size: list[int] | None,
         layer: torch.nn.Module,
-        weight_key: "QuantKey | None" = None,
-        activation_key: "QuantKey | None" = None,
+        activation_key: "QuantKey | None",
+        weight_key: "QuantKey",
         allow_vllm_cutlass: bool = False,
     ):
         super().__init__(layer.moe_config)
@@ -495,19 +495,6 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
         self.weight_scale_name = (
             "weight_scale_inv" if self.block_quant else "weight_scale"
         )
-
-        # Subclasses may pass explicit kernel keys (PTPC needs channelwise +
-        # per-token).
-        if weight_key is None:
-            if self.block_quant:
-                weight_key = kFp8Static128BlockSym
-            else:
-                weight_key = kFp8StaticTensorSym
-        if activation_key is None:
-            if self.block_quant:
-                activation_key = kFp8Dynamic128Sym
-            else:
-                activation_key = kFp8DynamicTensorSym
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
@@ -606,6 +593,7 @@ class Fp8PerTensorOnlineMoEMethod(_Fp8OnlineMoEBase):
         super().__init__(
             weight_block_size=None,
             layer=layer,
+            weight_key=kFp8StaticTensorSym,
             activation_key=get_moe_activation_quant_key(
                 self.default_activation_quant_key
             ),
@@ -668,6 +656,7 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
         super().__init__(
             weight_block_size=[128, 128],
             layer=layer,
+            weight_key=kFp8Static128BlockSym,
             activation_key=get_moe_activation_quant_key(
                 self.default_activation_quant_key
             ),

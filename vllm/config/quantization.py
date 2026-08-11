@@ -81,6 +81,7 @@ class QuantSpec:
     """Activation quantization key, or a name from QUANT_KEY_NAMES."""
 
     _fields_set: frozenset[str] = Field(init=False, repr=False, exclude=True)
+    """Names explicitly provided when constructing this spec."""
 
     def __post_init__(self) -> None:
         """

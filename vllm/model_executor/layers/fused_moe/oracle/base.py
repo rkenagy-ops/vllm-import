@@ -60,7 +60,8 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         args = get_current_vllm_config().model_config.quantization_config
         if not isinstance(args, QuantizationConfigArgs) or args.moe is None:
             return None, False
-        return args.moe.activation, "activation" in args.moe.model_fields_set
+
+        return args.moe.activation, "activation" in args.moe.fields_set
 
     @abstractmethod
     def backend_enum_cls(self) -> type[BackendT]:

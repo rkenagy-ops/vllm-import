@@ -36,6 +36,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     mxfp8_e4m3_quantize,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
@@ -46,9 +47,13 @@ class Mxfp8OnlineLinearMethod(_Fp8OnlineLinearBase):
     FP8 with block-32 scales) during weight loading.
     """
 
+    default_activation_quant_key = kMxfp8Dynamic
+
     def __init__(self):
         super().__init__()
-        self.activation_quant_key = get_linear_activation_quant_key("mxfp8")
+        self.activation_quant_key = get_linear_activation_quant_key(
+            self.default_activation_quant_key
+        )
 
         if (
             self.activation_quant_key is None
@@ -117,12 +122,13 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
 
     fp8_backend: "Fp8MoeBackend"
     experts_cls: "type[mk.FusedMoEExperts] | None"
+    default_activation_quant_key = kMxfp8Dynamic
 
     def __init__(self, *, layer: torch.nn.Module):
         super().__init__(layer.moe_config)
         self.weight_block_size: list[int] = [1, MXFP8_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
-        activation_key = get_moe_activation_quant_key("mxfp8")
+        activation_key = get_moe_activation_quant_key(self.default_activation_quant_key)
 
         _, has_explicit_activation_key = (
             MoEKernelOracle.get_user_moe_activation_override()

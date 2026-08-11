@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from pydantic import Field, GetPydanticSchema, ValidationInfo, field_validator
 from pydantic_core import core_schema
@@ -19,7 +19,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
-    kNvfp4Dynamic,
     kNvfp4Static,
 )
 
@@ -62,6 +61,8 @@ QuantKeyField = Annotated[
     ),
 ]
 
+_UNSET = cast(QuantKey | None, object())
+
 
 @config
 class QuantSpec:
@@ -73,11 +74,38 @@ class QuantSpec:
     error.
     """
 
-    weight: QuantKeyField = None
+    weight: QuantKeyField = _UNSET
     """Weight quantization key, or a name from QUANT_KEY_NAMES."""
 
-    activation: QuantKeyField = None
+    activation: QuantKeyField = _UNSET
     """Activation quantization key, or a name from QUANT_KEY_NAMES."""
+
+    _fields_set: frozenset[str] = Field(init=False, repr=False, exclude=True)
+
+    def __post_init__(self) -> None:
+        """
+        We need a way to distinguish cases where `activation` is set by the
+        user or is a default `None`, as `_ONLINE_SHORTHANDS` do not hold the
+        default activation quant key, but may be overridden by users, including
+        to `null`.
+        """
+        fields_set = set()
+        for field_name in ("weight", "activation"):
+            if getattr(self, field_name) is _UNSET:
+                setattr(self, field_name, None)
+            else:
+                fields_set.add(field_name)
+        self._fields_set = frozenset(fields_set)
+
+    @property
+    def fields_set(self) -> frozenset[str]:
+        """Names explicitly provided when constructing this spec."""
+        return self._fields_set
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, QuantSpec):
+            return False
+        return (self.weight, self.activation) == (other.weight, other.activation)
 
 
 @config
@@ -118,52 +146,37 @@ class QuantizationConfigArgs:
 # QuantizationConfigArgs; activation overrides go through quantization_config.
 _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     "fp8_per_tensor": QuantizationConfigArgs(
-        # NOTE: linear activation quant key is resolved
-        # in Fp8PerTensorOnlineLinearMethod.__init__
         linear=QuantSpec(weight=kFp8StaticTensorSym),
-        moe=QuantSpec(
-            weight=kFp8StaticTensorSym,
-            activation=kFp8DynamicTensorSym,
-        ),
+        moe=QuantSpec(weight=kFp8StaticTensorSym),
     ),
     "fp8_per_block": QuantizationConfigArgs(
-        linear=QuantSpec(
-            weight=kFp8Static128BlockSym,
-            activation=kFp8Dynamic128Sym,
-        ),
-        moe=QuantSpec(
-            weight=kFp8Static128BlockSym,
-            activation=kFp8Dynamic128Sym,
-        ),
+        linear=QuantSpec(weight=kFp8Static128BlockSym),
+        moe=QuantSpec(weight=kFp8Static128BlockSym),
     ),
     # Per-output-channel weight scale + dynamic per-token activation.
     # Same shape as llmcompressor's FP8_DYNAMIC recipe.
     "fp8_per_channel": QuantizationConfigArgs(
-        linear=QuantSpec(
-            weight=kFp8StaticChannelSym,
-            activation=kFp8DynamicTokenSym,
-        ),
-        moe=QuantSpec(
-            weight=kFp8StaticChannelSym,
-            activation=kFp8DynamicTokenSym,
-        ),
+        linear=QuantSpec(weight=kFp8StaticChannelSym),
+        moe=QuantSpec(weight=kFp8StaticChannelSym),
     ),
     "mxfp8": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kMxfp8Dynamic, activation=kMxfp8Dynamic),
-        moe=QuantSpec(weight=kMxfp8Dynamic, activation=kMxfp8Dynamic),
+        linear=QuantSpec(weight=kMxfp8Dynamic),
+        moe=QuantSpec(weight=kMxfp8Dynamic),
     ),
     "mxfp4": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kMxfp4Static, activation=kMxfp4Dynamic),
-        moe=QuantSpec(weight=kMxfp4Static, activation=kMxfp4Dynamic),
+        linear=QuantSpec(weight=kMxfp4Static),
+        moe=QuantSpec(weight=kMxfp4Static),
     ),
     # INT8 weight-only on MoE; linear stays unquantized (no `linear` field).
+    # TODO: this is broken since at least #41566, as Int8OnlineMoEMethod
+    # defaults to activation_quant_key=kInt8DynamicTokenSym.
     "int8_per_channel_weight_only": QuantizationConfigArgs(
         moe=QuantSpec(weight=kInt8StaticChannelSym),
     ),
     # Online NVFP4 on MoE with per-token dynamic activation scales (Blackwell +
     # FlashInfer TRTLLM only); linear stays unquantized (no `linear` field).
     "nvfp4_per_token": QuantizationConfigArgs(
-        moe=QuantSpec(weight=kNvfp4Static, activation=kNvfp4Dynamic),
+        moe=QuantSpec(weight=kNvfp4Static),
     ),
 }
 
@@ -215,20 +228,20 @@ def resolve_quantization_config(
             return base_spec
         if base_spec is None:
             return override_spec
-        fields = override_spec.model_fields_set | base_spec.model_fields_set
+
         values = {
             "weight": (
                 override_spec.weight
-                if "weight" in override_spec.model_fields_set
+                if "weight" in override_spec.fields_set
                 else base_spec.weight
             )
         }
-        if "activation" in fields:
-            values["activation"] = (
-                override_spec.activation
-                if "activation" in override_spec.model_fields_set
-                else base_spec.activation
-            )
+
+        if "activation" in override_spec.fields_set:
+            values["activation"] = override_spec.activation
+        else:
+            values["activation"] = base_spec.activation
+
         return QuantSpec(**values)
 
     return QuantizationConfigArgs(

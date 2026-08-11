@@ -164,6 +164,8 @@ class Fp8PerTensorOnlineLinearMethod(_Fp8OnlineLinearBase):
     """Online tensorwise FP8 linear quantization.
     Loads fp16/bf16 weights and quantizes them per-tensor during loading."""
 
+    default_activation_quant_key = None
+
     def __init__(self):
         super().__init__()
 
@@ -172,7 +174,9 @@ class Fp8PerTensorOnlineLinearMethod(_Fp8OnlineLinearBase):
         self.use_marlin = False
         self.marlin_input_dtype = None
         self.weight_quant_key = kFp8StaticTensorSym
-        self.activation_quant_key = get_linear_activation_quant_key("fp8_per_tensor")
+        self.activation_quant_key = get_linear_activation_quant_key(
+            self.default_activation_quant_key
+        )
         if self.activation_quant_key is None:
             if has_explicit_linear_activation_quant_key():
                 raise ValueError(
@@ -204,6 +208,7 @@ class Fp8PerTensorOnlineLinearMethod(_Fp8OnlineLinearBase):
             **extra_weight_attrs,
         )
 
+        assert self.activation_quant_key is not None
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=self.activation_quant_key,
             weight_quant_key=self.weight_quant_key,
@@ -271,10 +276,14 @@ class Fp8PerBlockOnlineLinearMethod(_Fp8OnlineLinearBase):
     """Online blockwise FP8 linear quantization.
     Loads fp16/bf16 weights and quantizes them per-block during loading."""
 
+    default_activation_quant_key = kFp8Dynamic128Sym
+
     def __init__(self):
         super().__init__()
         self.weight_block_size = [128, 128]
-        self.activation_quant_key = get_linear_activation_quant_key("fp8_per_block")
+        self.activation_quant_key = get_linear_activation_quant_key(
+            self.default_activation_quant_key
+        )
         if (
             self.activation_quant_key is None
             and has_explicit_linear_activation_quant_key()
@@ -308,6 +317,7 @@ class Fp8PerBlockOnlineLinearMethod(_Fp8OnlineLinearBase):
         )
         layer.weight_block_size = self.weight_block_size
 
+        assert self.activation_quant_key is not None
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=self.activation_quant_key,
             weight_quant_key=self.weight_quant_key,
@@ -361,10 +371,13 @@ class Fp8PtpcOnlineLinearMethod(_Fp8OnlineLinearBase):
     """
 
     weight_quant_key = kFp8StaticChannelSym
+    default_activation_quant_key = kFp8DynamicTokenSym
 
     def __init__(self):
         super().__init__()
-        self.activation_quant_key = get_linear_activation_quant_key("fp8_per_channel")
+        self.activation_quant_key = get_linear_activation_quant_key(
+            self.default_activation_quant_key
+        )
         if (
             self.activation_quant_key is None
             and has_explicit_linear_activation_quant_key()
@@ -394,6 +407,7 @@ class Fp8PtpcOnlineLinearMethod(_Fp8OnlineLinearBase):
             **extra_weight_attrs,
         )
 
+        assert self.activation_quant_key is not None
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=self.activation_quant_key,
             weight_quant_key=self.weight_quant_key,
@@ -582,6 +596,8 @@ class Fp8PerTensorOnlineMoEMethod(_Fp8OnlineMoEBase):
     """Online tensorwise FP8 MoE quantization.
     Loads fp16/bf16 weights and quantizes them per-tensor during loading."""
 
+    default_activation_quant_key = kFp8DynamicTensorSym
+
     def __init__(
         self,
         *,
@@ -590,7 +606,9 @@ class Fp8PerTensorOnlineMoEMethod(_Fp8OnlineMoEBase):
         super().__init__(
             weight_block_size=None,
             layer=layer,
-            activation_key=get_moe_activation_quant_key("fp8_per_tensor"),
+            activation_key=get_moe_activation_quant_key(
+                self.default_activation_quant_key
+            ),
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
@@ -640,6 +658,8 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
     """Online blockwise FP8 MoE quantization.
     Loads fp16/bf16 weights and quantizes them per-block during loading."""
 
+    default_activation_quant_key = kFp8Dynamic128Sym
+
     def __init__(
         self,
         *,
@@ -648,7 +668,9 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
         super().__init__(
             weight_block_size=[128, 128],
             layer=layer,
-            activation_key=get_moe_activation_quant_key("fp8_per_block"),
+            activation_key=get_moe_activation_quant_key(
+                self.default_activation_quant_key
+            ),
         )
 
     def maybe_roundup_sizes(
@@ -744,6 +766,7 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
 
     per_act_token_quant: bool = True
     per_out_ch_quant: bool = True
+    default_activation_quant_key = kFp8DynamicTokenSym
 
     def __init__(
         self,
@@ -756,7 +779,9 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
             weight_block_size=None,
             layer=layer,
             weight_key=kFp8StaticChannelSym,
-            activation_key=get_moe_activation_quant_key("fp8_per_channel"),
+            activation_key=get_moe_activation_quant_key(
+                self.default_activation_quant_key
+            ),
             allow_vllm_cutlass=True,
         )
         # Reject backends whose make_fp8_moe_quant_config branch silently

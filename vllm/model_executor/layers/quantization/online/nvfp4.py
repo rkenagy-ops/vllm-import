@@ -24,6 +24,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     amax_for_moe_weight_quant,
+    kNvfp4Dynamic,
     kNvfp4Static,
     weight_amax,
 )
@@ -86,6 +87,8 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     (SM100) only.
     """
 
+    default_activation_quant_key = kNvfp4Dynamic
+
     def __init__(
         self,
         *,
@@ -99,7 +102,9 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,
             weight_key=kNvfp4Static,
-            activation_key=get_moe_activation_quant_key("nvfp4_per_token"),
+            activation_key=get_moe_activation_quant_key(
+                self.default_activation_quant_key
+            ),
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:

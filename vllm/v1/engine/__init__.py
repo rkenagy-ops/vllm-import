@@ -92,6 +92,11 @@ class EngineCoreReadyResponse:
     kv_cache_size_tokens: int | None = None
     kv_cache_max_concurrency: float | None = None
     kv_events_config: KVEventsConfig | None = None
+    snapshot_generation: int = 0
+    snapshot_nonce: str | None = None
+    snapshot_id: str | None = None
+    snapshot_config_hash: str | None = None
+    snapshot_root_pid: int | None = None
 
 
 class EngineCoreRequest(

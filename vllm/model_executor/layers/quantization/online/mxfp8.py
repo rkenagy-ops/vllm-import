@@ -55,6 +55,8 @@ class Mxfp8OnlineLinearMethod(_Fp8OnlineLinearBase):
             self.default_activation_quant_key
         )
 
+        # TODO: remove once `init_mxfp8_linear_kernel` truly supports None
+        # activation quant key (currently ignored)
         if (
             self.activation_quant_key is None
             and has_explicit_linear_activation_quant_key()
@@ -133,6 +135,9 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
         _, has_explicit_activation_key = (
             MoEKernelOracle.get_user_moe_activation_override()
         )
+
+        # TODO: remove once `select_mxfp8_moe_backend` truly supports None
+        # activation quant key (currently ignored)
         if activation_key is None and has_explicit_activation_key:
             raise NotImplementedError(
                 "online MXFP8 MoE quantization does not support activation=null"

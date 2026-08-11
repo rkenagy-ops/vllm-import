@@ -178,8 +178,10 @@ class Fp8PerTensorOnlineLinearMethod(_Fp8OnlineLinearBase):
             self.default_activation_quant_key
         )
         if self.activation_quant_key is None:
+            # TODO: Remove once `init_fp8_linear_kernel` supports `None`
+            # activation quant key.
             if has_explicit_linear_activation_quant_key():
-                raise ValueError(
+                raise NotImplementedError(
                     "online FP8 per-tensor linear quantization does not support "
                     "activation=null"
                 )
@@ -284,11 +286,14 @@ class Fp8PerBlockOnlineLinearMethod(_Fp8OnlineLinearBase):
         self.activation_quant_key = get_linear_activation_quant_key(
             self.default_activation_quant_key
         )
+
+        # TODO: Remove once `init_fp8_linear_kernel` supports `None`
+        # activation quant key.
         if (
             self.activation_quant_key is None
             and has_explicit_linear_activation_quant_key()
         ):
-            raise ValueError(
+            raise NotImplementedError(
                 "online FP8 per-block linear quantization does not support "
                 "activation=null"
             )
@@ -378,11 +383,14 @@ class Fp8PtpcOnlineLinearMethod(_Fp8OnlineLinearBase):
         self.activation_quant_key = get_linear_activation_quant_key(
             self.default_activation_quant_key
         )
+
+        # TODO: Remove once `init_fp8_linear_kernel` supports `None`
+        # activation quant key.
         if (
             self.activation_quant_key is None
             and has_explicit_linear_activation_quant_key()
         ):
-            raise ValueError(
+            raise NotImplementedError(
                 "online FP8 per-channel linear quantization does not support "
                 "activation=null"
             )

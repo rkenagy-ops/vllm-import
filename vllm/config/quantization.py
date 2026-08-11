@@ -15,7 +15,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
-    kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
     kMxfp4Dynamic,
     kMxfp4Static,
@@ -68,8 +67,10 @@ QuantKeyField = Annotated[
 class QuantSpec:
     """Quantization spec for one layer kind (linear or MoE).
 
-    `None` on either side means the quantization implementation chooses its
-    default, typically inherited from the checkpoint.
+    An omitted activation key lets the quantization implementation choose its
+    default. An explicitly configured ``activation: null`` requests no
+    activation quantization; methods that do not support that request raise an
+    error.
     """
 
     weight: QuantKeyField = None
@@ -117,10 +118,9 @@ class QuantizationConfigArgs:
 # QuantizationConfigArgs; activation overrides go through quantization_config.
 _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     "fp8_per_tensor": QuantizationConfigArgs(
-        linear=QuantSpec(
-            weight=kFp8StaticTensorSym,
-            activation=kFp8DynamicTensorSym,
-        ),
+        # NOTE: linear activation quant key is resolved
+        # in Fp8PerTensorOnlineLinearMethod.__init__
+        linear=QuantSpec(weight=kFp8StaticTensorSym),
         moe=QuantSpec(
             weight=kFp8StaticTensorSym,
             activation=kFp8DynamicTensorSym,
@@ -158,10 +158,7 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     ),
     # INT8 weight-only on MoE; linear stays unquantized (no `linear` field).
     "int8_per_channel_weight_only": QuantizationConfigArgs(
-        moe=QuantSpec(
-            weight=kInt8StaticChannelSym,
-            activation=kInt8DynamicTokenSym,
-        ),
+        moe=QuantSpec(weight=kInt8StaticChannelSym),
     ),
     # Online NVFP4 on MoE with per-token dynamic activation scales (Blackwell +
     # FlashInfer TRTLLM only); linear stays unquantized (no `linear` field).
@@ -218,10 +215,21 @@ def resolve_quantization_config(
             return base_spec
         if base_spec is None:
             return override_spec
-        return QuantSpec(
-            weight=override_spec.weight or base_spec.weight,
-            activation=override_spec.activation or base_spec.activation,
-        )
+        fields = override_spec.model_fields_set | base_spec.model_fields_set
+        values = {
+            "weight": (
+                override_spec.weight
+                if "weight" in override_spec.model_fields_set
+                else base_spec.weight
+            )
+        }
+        if "activation" in fields:
+            values["activation"] = (
+                override_spec.activation
+                if "activation" in override_spec.model_fields_set
+                else base_spec.activation
+            )
+        return QuantSpec(**values)
 
     return QuantizationConfigArgs(
         linear=merge_spec(base.linear, quantization_config.linear),

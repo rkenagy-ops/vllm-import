@@ -35,6 +35,7 @@ from vllm.model_executor.layers.quantization.online.moe_base import (
 from vllm.model_executor.layers.quantization.online.utils import (
     get_linear_activation_quant_key,
     get_moe_activation_quant_key,
+    has_explicit_linear_activation_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -44,10 +45,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     weight_amax,
+)
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    cutlass_fp8_supported,
 )
 from vllm.model_executor.model_loader.reload.layerwise import (
     initialize_online_processing,
@@ -168,6 +173,16 @@ class Fp8PerTensorOnlineLinearMethod(_Fp8OnlineLinearBase):
         self.marlin_input_dtype = None
         self.weight_quant_key = kFp8StaticTensorSym
         self.activation_quant_key = get_linear_activation_quant_key("fp8_per_tensor")
+        if self.activation_quant_key is None:
+            if has_explicit_linear_activation_quant_key():
+                raise ValueError(
+                    "online FP8 per-tensor linear quantization does not support "
+                    "activation=null"
+                )
+            if cutlass_fp8_supported():
+                self.activation_quant_key = kFp8DynamicTokenSym
+            else:
+                self.activation_quant_key = kFp8DynamicTensorSym
 
     def create_weights(
         self,
@@ -260,6 +275,14 @@ class Fp8PerBlockOnlineLinearMethod(_Fp8OnlineLinearBase):
         super().__init__()
         self.weight_block_size = [128, 128]
         self.activation_quant_key = get_linear_activation_quant_key("fp8_per_block")
+        if (
+            self.activation_quant_key is None
+            and has_explicit_linear_activation_quant_key()
+        ):
+            raise ValueError(
+                "online FP8 per-block linear quantization does not support "
+                "activation=null"
+            )
         self.weight_quant_key = create_fp8_quant_key(
             static=True, group_shape=GroupShape(*self.weight_block_size)
         )
@@ -342,6 +365,14 @@ class Fp8PtpcOnlineLinearMethod(_Fp8OnlineLinearBase):
     def __init__(self):
         super().__init__()
         self.activation_quant_key = get_linear_activation_quant_key("fp8_per_channel")
+        if (
+            self.activation_quant_key is None
+            and has_explicit_linear_activation_quant_key()
+        ):
+            raise ValueError(
+                "online FP8 per-channel linear quantization does not support "
+                "activation=null"
+            )
 
     def create_weights(
         self,

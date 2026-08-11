@@ -379,8 +379,10 @@ def _resolve_activation_key(
 ) -> QuantKey | None:
     """Combine the model-supplied activation key with the user override.
     Raises on conflict (both set and disagreeing)."""
-    user_override = MoEKernelOracle.get_user_moe_activation_override()
-    if user_override is None:
+    user_override, has_user_override = (
+        MoEKernelOracle.get_user_moe_activation_override()
+    )
+    if not has_user_override:
         return model_activation_key
     if model_activation_key is None or model_activation_key == user_override:
         return user_override

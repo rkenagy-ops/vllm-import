@@ -55,12 +55,12 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
     """
 
     @staticmethod
-    def get_user_moe_activation_override() -> "QuantKey | None":
-        """Return the configured MoE activation quantization key, if any."""
+    def get_user_moe_activation_override() -> tuple["QuantKey | None", bool]:
+        """Return the configured MoE activation key and whether it was set."""
         args = get_current_vllm_config().model_config.quantization_config
         if not isinstance(args, QuantizationConfigArgs) or args.moe is None:
-            return None
-        return args.moe.activation
+            return None, False
+        return args.moe.activation, "activation" in args.moe.model_fields_set
 
     @abstractmethod
     def backend_enum_cls(self) -> type[BackendT]:

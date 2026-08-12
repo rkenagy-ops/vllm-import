@@ -174,9 +174,22 @@ class DeepseekV32IndexerBackend(AttentionBackend):
 
 
 class DeepseekV4IndexerBackend(DeepseekV32IndexerBackend):
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # ROCm runs adaptive verification through the per-token flattened
+        # indexer path, which derives row ownership from device decode lengths.
+        return (
+            current_platform.is_rocm()
+            or super().supports_device_cpu_query_lens_mismatch()
+        )
+
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V4_INDEXER"
+
+    @staticmethod
+    def get_builder_cls() -> type["DeepseekV4IndexerMetadataBuilder"]:
+        return DeepseekV4IndexerMetadataBuilder
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
@@ -533,6 +546,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             100
         ) and next_n not in (1, 2)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()
+        self.force_varlen_flattening = False
         logger.info_once(
             "DSA indexer decode path: use_flattening=%s supports_varlen=%s "
             "(next_n=%d, use_fp4_indexer_cache=%s)",
@@ -656,6 +670,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             assert self.decode_seq_lens_buffer.dim() == 1
             if (
                 not self.supports_varlen
+                and not self.force_varlen_flattening
                 and min_decode_len == max_decode_len
                 and num_decodes * max_decode_len == num_decode_tokens
             ):
@@ -1023,6 +1038,37 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         return attn_metadata
+
+
+class DeepseekV4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        spec_config = vllm_config.speculative_config
+        if (
+            current_platform.is_rocm()
+            and spec_config is not None
+            and spec_config.enable_adaptive_verification
+        ):
+            return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        spec_config = self.vllm_config.speculative_config
+        self.force_varlen_flattening = (
+            current_platform.is_rocm()
+            and spec_config is not None
+            and spec_config.enable_adaptive_verification
+        )
+        if self.force_varlen_flattening:
+            # The native ROCm indexer path assumes uniform request lengths.
+            # Flattening turns every live query token into an independent
+            # single-token row using device-side decode lengths.
+            self.use_flattening = True
 
 
 def build_prefill_chunk_metadata(

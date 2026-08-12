@@ -8,6 +8,10 @@ architectures must raise a clear ``ValueError`` instead of silently
 falling back to the Mixtral field convention.
 """
 
+import ast
+import re
+from pathlib import Path
+
 import pytest
 
 from benchmarks.kernels.benchmark_moe_utils import get_model_params
@@ -153,3 +157,34 @@ def test_step_moe():
 def test_unsupported_architecture_raises():
     with pytest.raises(ValueError, match="Unsupported architecture"):
         get_model_params(_make("UnknownMoeForCausalLM", num_local_experts=1))
+
+
+def test_whitelisted_architectures_exist_in_registry():
+    """Every model architecture dispatched in get_model_params() must be a
+    real entry in vllm/model_executor/models/registry.py.
+
+    Guards against typos / dead entries in the dispatch table (which would
+    silently serve no model at all). Config *class* names (e.g.
+    Qwen3_5MoeTextConfig) are intentionally not registry entries, so only
+    architectures following the *ForCausalLM / *ForConditionalGeneration
+    naming convention are checked.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    utils_src = (repo_root / "benchmarks" / "kernels"
+                 / "benchmark_moe_utils.py").read_text()
+    tree = ast.parse(utils_src)
+    fn = next(n for n in tree.body
+              if isinstance(n, ast.FunctionDef) and n.name == "get_model_params")
+    dispatched = {
+        n.value for n in ast.walk(fn)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        and (n.value.endswith("ForCausalLM")
+             or n.value.endswith("ForConditionalGeneration"))
+    }
+    reg_src = (repo_root / "vllm" / "model_executor" / "models"
+               / "registry.py").read_text()
+    registered = set(re.findall(r'"([A-Za-z0-9_]+)":\s*\(', reg_src))
+    missing = dispatched - registered
+    assert not missing, (
+        "architectures dispatched in get_model_params() are not registered in "
+        f"registry.py: {sorted(missing)}")

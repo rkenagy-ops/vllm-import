@@ -767,6 +767,14 @@ def get_model_params(config):
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
         "DeepseekV4ForCausalLM",
+        "DeepseekForCausalLM",
+        "LongcatFlashForCausalLM",
+        "MiMoV2ForCausalLM",
+        "MiMoV2FlashForCausalLM",
+        "NemotronHPuzzleForCausalLM",
+        "PanguEmbeddedForCausalLM",
+        "PanguProMoEV2ForCausalLM",
+        "PanguUltraMoEForCausalLM",
         "GlmMoeDsaForCausalLM",
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
@@ -782,6 +790,17 @@ def get_model_params(config):
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3NextForCausalLM",
+        "Qwen3_5MoeForCausalLM",
+        "AfmoeForCausalLM",
+        "BailingMoeForCausalLM",
+        "BailingMoeV2ForCausalLM",
+        "BailingMoeV2_5ForCausalLM",
+        "ExaoneMoeForCausalLM",
+        "LagunaForCausalLM",
+        "Lfm2MoeForCausalLM",
+        "Param2MoEForCausalLM",
+        "SarvamMLAForCausalLM",
+        "SarvamMoEForCausalLM",
     ):
         E = config.num_experts
         topk = config.num_experts_per_tok
@@ -817,14 +836,61 @@ def get_model_params(config):
         # Pixtral can contain different LLM architectures,
         # recurse to get their parameters
         return get_model_params(config.get_text_config())
-    else:
-        # Support for llama4
+    elif architecture in (
+        "Cohere2MoeForCausalLM",
+        "FlexOlmoForCausalLM",
+        "HYV3ForCausalLM",
+        "JambaForSequenceClassification",
+        "MiniCPMForCausalLM",
+        "OlmoeForCausalLM",
+    ):
+        E = config.num_experts
+        topk = config.num_experts_per_tok
+        intermediate_size = config.intermediate_size
+        hidden_size = config.hidden_size
+    elif architecture in (
+        "ArcticForCausalLM",
+        "GptOssForCausalLM",
+        "GraniteMoeForCausalLM",
+        "GraniteMoeHybridForCausalLM",
+        "GraniteMoeSharedForCausalLM",
+        "Llama4ForCausalLM",
+        "Llama4ForConditionalGeneration",
+        "MiniMaxM2ForCausalLM",
+        "MixtralForCausalLM",
+        "PhiMoEForCausalLM",
+    ):
+        # Mixtral / Llama-4 style: num_local_experts convention.
         config = config.get_text_config()
-        # Default: Mixtral.
         E = config.num_local_experts
         topk = config.num_experts_per_tok
         intermediate_size = config.intermediate_size
         hidden_size = config.hidden_size
+    elif architecture == "Gemma4ForCausalLM":
+        E = config.num_experts
+        topk = config.top_k_experts
+        intermediate_size = getattr(config, "moe_intermediate_size", None)
+        if intermediate_size is None:
+            intermediate_size = getattr(config, "expert_intermediate_size", None)
+        if intermediate_size is None:
+            intermediate_size = config.intermediate_size
+        hidden_size = config.hidden_size
+    elif architecture == "Ernie4_5_MoeForCausalLM":
+        E = config.moe_num_experts
+        topk = config.moe_k
+        intermediate_size = config.moe_intermediate_size
+        hidden_size = config.hidden_size
+    elif architecture in ("Step3TextForCausalLM", "Step3p5ForCausalLM"):
+        E = config.moe_num_experts
+        topk = config.moe_top_k
+        intermediate_size = config.moe_intermediate_size
+        hidden_size = config.hidden_size
+    else:
+        raise ValueError(
+            f"Unsupported architecture {architecture!r} for MoE benchmarking. "
+            "Please add it to get_model_params() in "
+            "benchmarks/kernels/benchmark_moe.py."
+        )
     return E, topk, intermediate_size, hidden_size
 
 

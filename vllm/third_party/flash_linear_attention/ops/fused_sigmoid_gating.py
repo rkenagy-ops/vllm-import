@@ -58,7 +58,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
-    USE_BF16_SEMANTICS: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -134,7 +133,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * softplus_x
 
         # compute beta_output = sigmoid(b)
-        if USE_BF16_SEMANTICS:
+        if q.dtype.element_ty == tl.bfloat16:
             b_beta = (
                 tl.sigmoid(b_b.to(tl.float32))
                 .to(b.dtype.element_ty)
@@ -144,7 +143,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             b_beta = tl.sigmoid(b_b.to(tl.float32))
 
         if USE_QK_L2NORM_IN_KERNEL:
-            if USE_BF16_SEMANTICS:
+            if q.dtype.element_ty == tl.bfloat16:
                 q_dtype: tl.constexpr = q.dtype.element_ty
                 k_dtype: tl.constexpr = k.dtype.element_ty
                 q_f32 = b_q.to(tl.float32)
@@ -300,7 +299,6 @@ def fused_sigmoid_gating_delta_rule_update(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
-        USE_BF16_SEMANTICS=q.dtype == torch.bfloat16,
         num_warps=num_warps,
         num_stages=num_stages,
     )

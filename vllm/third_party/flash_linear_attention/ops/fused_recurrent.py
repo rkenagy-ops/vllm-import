@@ -278,7 +278,6 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
-    USE_BF16_SEMANTICS: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -312,7 +311,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0).to(tl.float32)
 
     if USE_QK_L2NORM_IN_KERNEL:
-        if USE_BF16_SEMANTICS:
+        if mixed_qkv.dtype.element_ty == tl.bfloat16:
             input_dtype: tl.constexpr = mixed_qkv.dtype.element_ty
             q_f32 = b_q.to(tl.float32)
             q_sq = (q_f32 * q_f32).to(input_dtype).to(tl.float32)
@@ -492,7 +491,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-        USE_BF16_SEMANTICS=mixed_qkv.dtype == torch.bfloat16,
         num_warps=num_warps,
         num_stages=num_stages,
     )

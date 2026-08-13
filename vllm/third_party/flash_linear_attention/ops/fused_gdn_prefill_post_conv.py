@@ -47,7 +47,6 @@ def _fused_post_conv_kernel(
     APPLY_L2NORM: tl.constexpr,
     L2NORM_EPS: tl.constexpr,
     OUTPUT_G_EXP: tl.constexpr,
-    USE_BF16_SEMANTICS: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BK: tl.constexpr,
@@ -83,7 +82,7 @@ def _fused_post_conv_kernel(
         k_vals = tl.load(mixed_qkv_ptr + k_offsets, mask=mask_2d, other=0)
 
         if APPLY_L2NORM:
-            if USE_BF16_SEMANTICS:
+            if mixed_qkv_ptr.dtype.element_ty == tl.bfloat16:
                 input_dtype: tl.constexpr = mixed_qkv_ptr.dtype.element_ty
                 q_f32 = q_vals.to(tl.float32)
                 q_sq = (q_f32 * q_f32).to(input_dtype).to(tl.float32)
@@ -165,7 +164,7 @@ def _fused_post_conv_kernel(
         if OUTPUT_G_EXP:
             g_vals = tl.exp(g_vals)
 
-        if USE_BF16_SEMANTICS:
+        if mixed_qkv_ptr.dtype.element_ty == tl.bfloat16:
             beta_vals = (
                 tl.sigmoid(b_vals.to(tl.float32))
                 .to(b_ptr.dtype.element_ty)
@@ -267,7 +266,6 @@ def fused_post_conv_prep(
         APPLY_L2NORM=apply_l2norm,
         L2NORM_EPS=1e-6,
         OUTPUT_G_EXP=output_g_exp,
-        USE_BF16_SEMANTICS=dtype == torch.bfloat16,
         SOFTPLUS_THRESHOLD=20.0,
         BLOCK_T=BLOCK_T,
         BK=BK,

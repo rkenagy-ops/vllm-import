@@ -25,6 +25,7 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -179,6 +180,81 @@ class OAIAttention(nn.Module):
         return output
 
 
+class GptOssRoutedExperts(RoutedExperts):
+    """Load one GPT-OSS expert at a time without assembling the global stack.
+
+    Weight tensors keep their checkpoint orientation: ``w13`` is ``[H, 2I]``
+    with interleaved gate/up values and ``w2`` is ``[I, H]``.
+    """
+
+    def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: bool = False,
+    ) -> bool | None:
+        if shard_id not in ("gpt_oss_w13", "gpt_oss_w2"):
+            return super().weight_loader(
+                param,
+                loaded_weight,
+                weight_name,
+                shard_id,
+                expert_id,
+                return_success,
+            )
+
+        expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
+        if expert_id == -1:
+            return False if return_success else None
+
+        parallel = self.moe_config.moe_parallel_config
+        tp_size, tp_rank = parallel.tp_size, parallel.tp_rank
+        expert_data = param.data[expert_id]
+
+        if shard_id == "gpt_oss_w13":
+            if "bias" in weight_name:
+                # GPT-OSS stores [gate_0, up_0, gate_1, up_1, ...].
+                intermediate_size = loaded_weight.shape[0] // 2
+                per_rank_size = cdiv(intermediate_size, tp_size)
+                start = 2 * per_rank_size * tp_rank
+                available = loaded_weight.shape[0] - start
+                if available <= 0:
+                    return True if return_success else None
+                size = min(2 * per_rank_size, available)
+                loaded_weight = loaded_weight.narrow(0, start, size)
+            else:
+                # Slice paired gate/up values before converting [H, 2I]
+                # checkpoint orientation to the runtime [2I, H] orientation.
+                intermediate_size = loaded_weight.shape[1] // 2
+                per_rank_size = cdiv(intermediate_size, tp_size)
+                start = 2 * per_rank_size * tp_rank
+                available = loaded_weight.shape[1] - start
+                if available <= 0:
+                    return True if return_success else None
+                size = min(2 * per_rank_size, available)
+                loaded_weight = loaded_weight.narrow(1, start, size)
+                loaded_weight = loaded_weight.t().contiguous()
+        elif "bias" in weight_name:
+            if tp_rank != 0:
+                loaded_weight = torch.zeros_like(loaded_weight)
+        else:
+            per_rank_size = cdiv(loaded_weight.shape[0], tp_size)
+            start = per_rank_size * tp_rank
+            available = loaded_weight.shape[0] - start
+            if available <= 0:
+                return True if return_success else None
+            size = min(per_rank_size, available)
+            loaded_weight = loaded_weight.narrow(0, start, size)
+            loaded_weight = loaded_weight.t().contiguous()
+
+        slices = tuple(slice(0, dim_size) for dim_size in loaded_weight.shape)
+        expert_data[slices].copy_(loaded_weight)
+        return True if return_success else None
+
+
 class MLPBlock(torch.nn.Module):
     def __init__(
         self,
@@ -223,6 +299,7 @@ class MLPBlock(torch.nn.Module):
             has_bias=True,
             activation="swigluoai",
             is_sequence_parallel=self.is_sequence_parallel,
+            routed_experts_cls=GptOssRoutedExperts,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1018,6 +1095,26 @@ class GptOssModel(nn.Module, EagleModelMixin):
             if is_pp_missing_parameter(name, self):
                 continue
 
+            streamed_expert = self._get_streamed_expert_info(name)
+            if streamed_expert is not None:
+                layer_id, expert_id, fused_name, shard_id = streamed_expert
+                experts = self.layers[layer_id].mlp.experts
+                if experts._map_global_expert_id_to_local_expert_id(expert_id) == -1:
+                    continue
+                param = params_dict[fused_name]
+                weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
+                success = weight_loader(
+                    param,
+                    weight,
+                    weight_name=fused_name,
+                    shard_id=shard_id,
+                    expert_id=expert_id,
+                    return_success=True,
+                )
+                if success:
+                    loaded_params.add(fused_name)
+                continue
+
             if ".w13_weight" in name:
                 # Handle MLP gate and up projection weights
                 # Extract gate and up projection parts
@@ -1095,6 +1192,33 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 weight_loader(param, weight)
             loaded_params.add(name)
         return loaded_params
+
+    @staticmethod
+    def _get_streamed_expert_info(
+        name: str,
+    ) -> tuple[int, int, str, str] | None:
+        """Parse ``...experts.<expert_id>.<fused_param>`` checkpoint keys."""
+        if ".mlp.experts." not in name:
+            return None
+        suffix_to_shard = {
+            "w13_weight": "gpt_oss_w13",
+            "w13_bias": "gpt_oss_w13",
+            "w2_weight": "gpt_oss_w2",
+            "w2_bias": "gpt_oss_w2",
+        }
+        suffix = name.rsplit(".", 1)[-1]
+        shard_id = suffix_to_shard.get(suffix)
+        if shard_id is None:
+            return None
+
+        prefix, expert_suffix = name.split(".mlp.experts.", maxsplit=1)
+        expert_id_str, separator, param_suffix = expert_suffix.partition(".")
+        if not separator or not expert_id_str.isdigit():
+            return None
+        expert_id = int(expert_id_str)
+        layer_id = extract_layer_index(prefix)
+        fused_name = f"{prefix}.mlp.experts.routed_experts.{param_suffix}"
+        return layer_id, expert_id, fused_name, shard_id
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [

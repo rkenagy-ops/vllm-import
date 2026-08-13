@@ -423,9 +423,12 @@ def batched_triton_kernel(
     )
 
 
-# A batched per-expert GEMM never has more than this many rows, so the M tile
-# gains nothing above it while the wider accumulator costs registers.
+# Cap the per-expert GEMM's M tile. get_default_config sizes M from the total
+# token capacity, so above M=512 it picks a 128-row tile no single expert can
+# fill. Hopper is fastest at 32 across every measured occupancy; Blackwell keeps
+# 64 because tcgen05's wider MMA still wins the dense per-expert GEMMs.
 _BATCHED_MAX_BLOCK_M = 64
+_BATCHED_MAX_BLOCK_M_HOPPER = 32
 
 
 def get_default_batched_config(
@@ -451,7 +454,10 @@ def get_default_batched_config(
 
     # Only ever shrink: get_default_config already picks a small M tile for the
     # shapes it considers latency-bound, and widening it there would regress.
-    config["BLOCK_SIZE_M"] = min(config["BLOCK_SIZE_M"], _BATCHED_MAX_BLOCK_M)
+    max_block_m = _BATCHED_MAX_BLOCK_M
+    if current_platform.is_cuda() and current_platform.is_device_capability(90):
+        max_block_m = _BATCHED_MAX_BLOCK_M_HOPPER
+    config["BLOCK_SIZE_M"] = min(config["BLOCK_SIZE_M"], max_block_m)
 
     # Narrower N/K tiles measured 1.24x on Xe on top of the M cap, but that is a
     # per-architecture tile choice; other platforms keep the shared config's.

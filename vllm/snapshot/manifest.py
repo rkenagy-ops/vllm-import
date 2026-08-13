@@ -7,9 +7,7 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeAlias, cast
-
-JsonScalar: TypeAlias = str | int | float | bool | None
+from typing import Any, cast
 
 
 class SnapshotError(RuntimeError):
@@ -56,7 +54,7 @@ class SnapshotManifest:
     served_model_name: str
     model_revision: str
     tokenizer_revision: str
-    engine_args: tuple[tuple[str, JsonScalar], ...]
+    engine_argv: tuple[str, ...]
     environment: tuple[tuple[str, str], ...]
     process_tree: tuple[int, ...]
     cuda_holders: tuple[int, ...]
@@ -155,10 +153,10 @@ def _manifest_to_dict(manifest: SnapshotManifest) -> dict[str, object]:
 
 def _manifest_from_dict(value: dict[str, object]) -> SnapshotManifest:
     value = dict(value)
-    engine_args = cast(list[list[JsonScalar]], value["engine_args"])
+    engine_argv = cast(list[str], value["engine_argv"])
     environment = cast(list[list[str]], value["environment"])
     socket_inventory = cast(list[dict[str, Any]], value["socket_inventory"])
-    value["engine_args"] = tuple((str(key), item) for key, item in engine_args)
+    value["engine_argv"] = tuple(str(item) for item in engine_argv)
     value["environment"] = tuple((str(key), str(item)) for key, item in environment)
     value["process_tree"] = tuple(cast(list[int], value["process_tree"]))
     value["cuda_holders"] = tuple(cast(list[int], value["cuda_holders"]))
@@ -230,8 +228,7 @@ def read_manifest(path: Path) -> SnapshotManifest:
 
 
 def inspect_snapshot(path: Path) -> dict[str, object]:
-    manifest = read_manifest(path)
-    inspected = json.loads(json.dumps(_manifest_to_dict(manifest)))
+    inspected = dataclasses.asdict(read_manifest(path))
     inspected["support_boundary"] = "same-host Linux x86_64 TP1"
     inspected["trusted_private_artifact"] = True
     return inspected

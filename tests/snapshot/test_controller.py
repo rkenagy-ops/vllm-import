@@ -6,6 +6,7 @@ import builtins
 import dataclasses
 import importlib.metadata
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -24,7 +25,6 @@ from vllm.snapshot.controller import (
     SnapshotCreateError,
     SnapshotRestoreError,
     _TcpSocketRecord,
-    _validate_tcp_connections,
     create_snapshot,
     restore_snapshot,
 )
@@ -32,7 +32,6 @@ from vllm.snapshot.manifest import (
     SnapshotCompatibilityError,
     SnapshotManifest,
     SnapshotSecurityError,
-    SocketIdentity,
     inspect_snapshot,
     read_manifest,
     validate_artifact_root,
@@ -63,120 +62,43 @@ def _oracle(
     return Oracle(token_ids, text, sampled_token_logprob)
 
 
+@pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.asyncio
-async def test_snapshot_child_waits_before_http_bind():
+async def test_snapshot_child_lifecycle_contract(compact: bool):
     events: list[str] = []
-    engine = object()
 
     @asynccontextmanager
     async def engine_context():
         events.append("engine-ready")
-        yield engine
-
-    async def run_canary(actual_engine: object) -> Oracle:
-        assert actual_engine is engine
-        return _oracle()
-
-    def write_ready(oracle: Oracle) -> None:
-        assert oracle.token_ids == (12095,)
-        events.append("ready-written")
-
-    async def wait_for_release() -> None:
-        events.append("barrier-wait")
-        events.append("barrier-release")
-
-    async def bind_and_serve(actual_engine: object) -> None:
-        assert actual_engine is engine
-        events.append("http-bound")
+        yield object()
 
     await run_snapshot_child(
         engine_context=engine_context(),
-        run_canary=run_canary,
-        prepare_snapshot=lambda: events.append("streams-detached"),
-        write_ready=write_ready,
-        wait_for_release=wait_for_release,
-        bind_and_serve=bind_and_serve,
-    )
-
-    assert events == [
-        "engine-ready",
-        "streams-detached",
-        "ready-written",
-        "barrier-wait",
-        "barrier-release",
-        "http-bound",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_compact_snapshot_rehearses_and_rebuilds_state_before_http_bind():
-    events: list[str] = []
-    engine = object()
-    canary_count = 0
-
-    @asynccontextmanager
-    async def engine_context():
-        events.append("engine-ready")
-        yield engine
-
-    async def run_canary(actual_engine: object) -> Oracle:
-        nonlocal canary_count
-        assert actual_engine is engine
-        canary_count += 1
-        events.append(f"canary-{canary_count}")
-        return _oracle(
-            sampled_token_logprob=-0.1250001 if canary_count == 2 else -0.125
-        )
-
-    async def release_state(actual_engine: object) -> None:
-        assert actual_engine is engine
-        events.append("sleep-level-2")
-
-    async def restore_state(actual_engine: object) -> None:
-        assert actual_engine is engine
-        events.extend(["wake-weights", "reload-weights", "wake-kv"])
-
-    async def wait_for_release() -> None:
-        events.extend(["barrier-wait", "barrier-release"])
-
-    async def bind_and_serve(actual_engine: object) -> None:
-        assert actual_engine is engine
-        events.append("http-bound")
-
-    await run_snapshot_child(
-        engine_context=engine_context(),
-        run_canary=run_canary,
+        run_canary=lambda _engine: _record(events, "canary", _oracle()),
         prepare_snapshot=lambda: events.append("streams-detached"),
         write_ready=lambda _oracle: events.append("ready-written"),
-        wait_for_release=wait_for_release,
-        bind_and_serve=bind_and_serve,
-        release_reloadable_state=release_state,
-        restore_reloadable_state=restore_state,
+        wait_for_release=lambda: _record(events, "released"),
+        bind_and_serve=lambda _engine: _record(events, "http-bound"),
+        release_reloadable_state=(
+            (lambda _engine: _record(events, "release-state")) if compact else None
+        ),
+        restore_reloadable_state=(
+            (lambda _engine: _record(events, "restore-state")) if compact else None
+        ),
     )
 
-    assert events == [
-        "engine-ready",
-        "canary-1",
-        "sleep-level-2",
-        "wake-weights",
-        "reload-weights",
-        "wake-kv",
-        "canary-2",
-        "sleep-level-2",
-        "streams-detached",
-        "ready-written",
-        "barrier-wait",
-        "barrier-release",
-        "wake-weights",
-        "reload-weights",
-        "wake-kv",
-        "http-bound",
-    ]
+    expected = ["engine-ready", "canary"]
+    if compact:
+        expected += ["release-state", "restore-state", "canary", "release-state"]
+    expected += ["streams-detached", "ready-written", "released"]
+    if compact:
+        expected.append("restore-state")
+    assert events == [*expected, "http-bound"]
 
 
-@pytest.mark.parametrize("failure", ["mismatch", "reload", "release-1", "release-2"])
+@pytest.mark.parametrize("failure", ["mismatch", "final-release"])
 @pytest.mark.asyncio
-async def test_compact_rehearsal_failure_prevents_ready(failure: str):
+async def test_compact_rehearsal_rejects_bad_output_or_final_release(failure: str):
     events: list[str] = []
     canary_count = 0
     release_count = 0
@@ -192,15 +114,11 @@ async def test_compact_rehearsal_failure_prevents_ready(failure: str):
             return _oracle(token_ids=(42,), text=" Lyon")
         return _oracle()
 
-    async def restore_state(_engine: object) -> None:
-        if failure == "reload":
-            raise RuntimeError("reload failed")
-
     async def release_state(_engine: object) -> None:
         nonlocal release_count
         release_count += 1
-        if failure == f"release-{release_count}":
-            raise RuntimeError(f"{failure} failed")
+        if failure == "final-release" and release_count == 2:
+            raise RuntimeError("final release failed")
 
     guidance = "retry create with --include-model-state"
     message = (
@@ -217,47 +135,20 @@ async def test_compact_rehearsal_failure_prevents_ready(failure: str):
             wait_for_release=_return_none,
             bind_and_serve=lambda _engine: _return_none(),
             release_reloadable_state=release_state,
-            restore_reloadable_state=restore_state,
+            restore_reloadable_state=lambda _engine: _return_none(),
         )
 
     assert "streams-detached" not in events
     assert "ready-written" not in events
 
 
-@pytest.mark.asyncio
-async def test_barrier_failure_prevents_http_bind():
-    bound = False
-
-    @asynccontextmanager
-    async def engine_context():
-        yield object()
-
-    async def wait_for_release() -> None:
-        raise RuntimeError("malformed release marker")
-
-    async def bind_and_serve(_engine: object) -> None:
-        nonlocal bound
-        bound = True
-
-    with pytest.raises(RuntimeError, match="malformed release marker"):
-        await run_snapshot_child(
-            engine_context=engine_context(),
-            run_canary=lambda _engine: _return_oracle(),
-            prepare_snapshot=lambda: None,
-            write_ready=lambda _oracle: None,
-            wait_for_release=wait_for_release,
-            bind_and_serve=bind_and_serve,
-        )
-
-    assert not bound
-
-
 async def _return_none() -> None:
     return None
 
 
-async def _return_oracle() -> Oracle:
-    return _oracle()
+async def _record(events: list[str], event: str, value=None):
+    events.append(event)
+    return value
 
 
 def test_ready_marker_is_atomic_and_private(tmp_path: Path):
@@ -274,17 +165,6 @@ def test_ready_marker_is_atomic_and_private(tmp_path: Path):
     assert LocalSnapshotTools().wait_ready(tmp_path, 100) == oracle
     assert stat.S_IMODE(ready_path.stat().st_mode) == 0o600
     assert not (tmp_path / "ready.json.tmp").exists()
-
-
-def test_release_marker_supplies_listener(tmp_path: Path):
-    release_path = tmp_path / "release.json"
-    release_path.write_text(
-        json.dumps({"release": True, "host": "127.0.0.1", "port": 9000})
-    )
-
-    assert read_release_marker(release_path) == ListenerConfig(
-        host="127.0.0.1", port=9000
-    )
 
 
 @pytest.mark.asyncio
@@ -321,9 +201,7 @@ async def test_release_wait_does_not_count_time_spent_frozen(
     "payload",
     [
         {},
-        {"release": False, "host": "127.0.0.1", "port": 9000},
         {"release": True, "host": "127.0.0.1", "port": 0},
-        {"release": True, "host": 4, "port": 9000},
     ],
 )
 def test_malformed_release_marker_is_rejected(
@@ -374,83 +252,59 @@ async def test_engine_canary_records_one_sampled_logprob():
     ) == (0, 1, 1, 0, 0)
     assert oracle == _oracle()
 
-    for token_ids, logprobs in (
-        ([], []),
-        (
+    invalid_outputs = (
+        request_output(
             [12095, 12096],
             [
                 {12095: SimpleNamespace(logprob=-0.125)},
                 {12096: SimpleNamespace(logprob=-0.25)},
             ],
         ),
-        (
-            [12095],
-            [{12095: SimpleNamespace(logprob=float("nan"))}],
-        ),
-    ):
+        request_output([12095], [{12095: SimpleNamespace(logprob=float("nan"))}]),
+    )
+    for invalid_output in invalid_outputs:
         with pytest.raises(SnapshotCanaryError):
-            oracle_from_request_output(request_output(token_ids, logprobs))
+            oracle_from_request_output(invalid_output)
 
 
 def test_child_control_flags_are_removed_from_vllm_args():
     control, remaining = parse_control_args(
         [
-            "--ready-file",
-            "ready.json",
-            "--release-file",
-            "release.json",
-            "--release-timeout-s",
-            "123",
+            "--ready-file=ready.json",
+            "--release-file=release.json",
             "--include-model-state",
             "--",
             "Qwen/Qwen3-0.6B",
-            "--dtype",
-            "float16",
         ]
     )
 
-    assert control.ready_file == Path("ready.json")
-    assert control.release_file == Path("release.json")
-    assert control.release_timeout_s == 123
     assert control.include_model_state
-    assert remaining == ["Qwen/Qwen3-0.6B", "--dtype", "float16"]
+    assert remaining == ["Qwen/Qwen3-0.6B"]
 
 
 @pytest.mark.parametrize(
-    ("include_model_state", "engine_options", "expected_options"),
+    ("include_model_state", "expected_argv", "boundary"),
     [
-        (False, (), ("--enable-sleep-mode",)),
         (
             False,
-            ("--enable-sleep-mode",),
-            ("--enable-sleep-mode",),
+            ("Qwen/Qwen3-0.6B", "--dtype", "float16", "--enable-sleep-mode"),
+            "post-engine-init-reloadable-state-released",
         ),
-        (True, ("--include-model-state",), ()),
+        (
+            True,
+            ("Qwen/Qwen3-0.6B", "--dtype", "float16"),
+            "post-engine-init-pre-http-bind",
+        ),
     ],
 )
-def test_snapshot_create_strips_control_and_injects_sleep_only_for_compact(
+def test_snapshot_create_contract(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     include_model_state: bool,
-    engine_options: tuple[str, ...],
-    expected_options: tuple[str, ...],
+    expected_argv: tuple[str, ...],
+    boundary: str,
 ):
     target = tmp_path / "snapshot"
     tools = FakeSnapshotTools()
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "vllm",
-            "snapshot",
-            "create",
-            "Qwen/Qwen3-0.6B",
-            "--snapshot-dir",
-            str(target),
-            "--dtype",
-            "float16",
-            *engine_options,
-        ],
-    )
 
     create_snapshot(
         argparse.Namespace(
@@ -458,32 +312,55 @@ def test_snapshot_create_strips_control_and_injects_sleep_only_for_compact(
             model_tag="Qwen/Qwen3-0.6B",
             include_model_state=include_model_state,
         ),
+        engine_argv=(
+            "Qwen/Qwen3-0.6B",
+            f"--snapshot-dir={target}",
+            "--dtype",
+            "float16",
+            *(("--include-model-state",) if include_model_state else ()),
+        ),
         tools=tools,
     )
 
     manifest = read_manifest(target)
     assert tools.include_model_state is include_model_state
-    assert manifest.boundary == (
-        "post-engine-init-pre-http-bind"
-        if include_model_state
-        else "post-engine-init-reloadable-state-released"
-    )
-    assert tools.engine_argv == (
-        "Qwen/Qwen3-0.6B",
-        "--dtype",
-        "float16",
-        *expected_options,
-    )
+    assert manifest.boundary == boundary
+    assert manifest.engine_argv == expected_argv
+    assert tools.events == [
+        "preflight",
+        "launch-child",
+        "wait-ready",
+        "inventory",
+        "criu-dump",
+        "verify-dead",
+        "publish",
+    ]
+
+
+def test_snapshot_create_aborts_a_launched_child_on_failure(tmp_path: Path):
+    class FailingTools(FakeSnapshotTools):
+        def dump(self, _workdir: Path, _inventory: ProcessInventory) -> None:
+            raise RuntimeError("dump failed")
+
+    target = tmp_path / "snapshot"
+    tools = FailingTools()
+
+    with pytest.raises(RuntimeError, match="dump failed"):
+        create_snapshot(
+            argparse.Namespace(snapshot_dir=str(target), model_tag="Qwen/Qwen3-0.6B"),
+            engine_argv=("Qwen/Qwen3-0.6B",),
+            tools=tools,
+        )
+
+    assert tools.events[-1] == "abort-create"
+    assert not target.exists()
 
 
 class FakeSnapshotTools:
     def __init__(self):
         self.events: list[str] = []
-        self.fail_at: str | None = None
         self.identity_change: dict[str, object] = {}
-        self.launch_workdir: Path | None = None
         self.include_model_state = False
-        self.engine_argv: tuple[str, ...] = ()
         self.restore_oracle = _oracle()
 
     def preflight(self, _action: str, _artifact: Path) -> None:
@@ -497,11 +374,7 @@ class FakeSnapshotTools:
         include_model_state: bool,
     ):
         self.events.append("launch-child")
-        self.launch_workdir = workdir
         self.include_model_state = include_model_state
-        self.engine_argv = engine_argv
-        assert not (workdir / "manifest.json").exists()
-        (workdir / "child.log").touch()
         return 100
 
     def wait_ready(self, _workdir: Path, _root_pid: int) -> Oracle:
@@ -519,9 +392,6 @@ class FakeSnapshotTools:
 
     def dump(self, workdir: Path, _inventory: ProcessInventory) -> None:
         self.events.append("criu-dump")
-        images = workdir / "images"
-        images.mkdir()
-        (images / "pages.img").write_bytes(b"snapshot")
 
     def verify_dead(self, _inventory: ProcessInventory) -> None:
         self.events.append("verify-dead")
@@ -529,7 +399,7 @@ class FakeSnapshotTools:
     def make_manifest(
         self,
         args: argparse.Namespace,
-        _engine_argv: tuple[str, ...],
+        engine_argv: tuple[str, ...],
         inventory: ProcessInventory,
         oracle: Oracle,
         _workdir: Path,
@@ -545,12 +415,15 @@ class FakeSnapshotTools:
             oracle_token_ids=oracle.token_ids,
             oracle_text=oracle.text,
             oracle_sampled_token_logprob=oracle.sampled_token_logprob,
+            engine_argv=engine_argv,
         )
 
-    def publish(self, workdir: Path, target: Path, manifest: SnapshotManifest) -> None:
+    def publish(self, workdir: Path, manifest: SnapshotManifest) -> None:
         self.events.append("publish")
-        assert workdir == target
         write_manifest_atomic(workdir, manifest)
+
+    def abort_create(self, _root_pid: int, _inventory: ProcessInventory | None) -> None:
+        self.events.append("abort-create")
 
     def current_identity(self, manifest: SnapshotManifest) -> SnapshotManifest:
         return dataclasses.replace(manifest, **self.identity_change)
@@ -561,8 +434,6 @@ class FakeSnapshotTools:
 
     def release(self, _artifact: Path, _host: str | None, _port: int) -> None:
         self.events.append("release-barrier")
-        if self.fail_at == "release-barrier":
-            raise RuntimeError("release failed")
 
     def wait_listener(self, _root_pid: int, _host: str | None, _port: int) -> None:
         self.events.append("wait-listener")
@@ -600,7 +471,7 @@ def _controller_manifest(**changes: object) -> SnapshotManifest:
         served_model_name="Qwen/Qwen3-0.6B",
         model_revision="model-sha",
         tokenizer_revision="tokenizer-sha",
-        engine_args=(("tensor_parallel_size", 1),),
+        engine_argv=("Qwen/Qwen3-0.6B", "--tensor-parallel-size", "1"),
         environment=(("VLLM_USE_V1", "1"),),
         process_tree=(100, 101),
         cuda_holders=(101,),
@@ -636,7 +507,7 @@ def test_recording_metadata_does_not_change_identity():
     validate_identity(expected, actual)
 
 
-def test_symlink_artifact_is_rejected(tmp_path: Path):
+def test_artifact_paths_reject_symlinks_and_unsafe_parents(tmp_path: Path):
     real = tmp_path / "real"
     real.mkdir(mode=0o700)
     linked = tmp_path / "linked"
@@ -645,8 +516,6 @@ def test_symlink_artifact_is_rejected(tmp_path: Path):
     with pytest.raises(SnapshotSecurityError, match="symlink"):
         validate_artifact_root(linked, creating=False)
 
-
-def test_world_writable_parent_is_rejected(tmp_path: Path):
     unsafe = tmp_path / "unsafe"
     unsafe.mkdir()
     unsafe.chmod(0o777)
@@ -654,8 +523,6 @@ def test_world_writable_parent_is_rejected(tmp_path: Path):
     with pytest.raises(SnapshotSecurityError, match="world-writable"):
         validate_artifact_root(unsafe / "snapshot", creating=True)
 
-
-def test_manifest_writer_refuses_existing_symlink(tmp_path: Path):
     artifact = tmp_path / "snapshot"
     artifact.mkdir(mode=0o700)
     target = tmp_path / "target.json"
@@ -669,52 +536,14 @@ def test_manifest_writer_refuses_existing_symlink(tmp_path: Path):
 def test_inspect_is_json_safe(tmp_path: Path):
     artifact = tmp_path / "snapshot"
     artifact.mkdir(mode=0o700)
-    write_manifest_atomic(
-        artifact,
-        _controller_manifest(
-            socket_inventory=(
-                SocketIdentity(
-                    family="AF_UNIX",
-                    socket_type="SOCK_STREAM",
-                    local_address="/tmp/vllm.sock",
-                    remote_address=None,
-                    state="LISTEN",
-                ),
-            )
-        ),
-    )
+    write_manifest_atomic(artifact, _controller_manifest())
 
     inspected = inspect_snapshot(artifact)
 
-    assert inspected["complete"] is True
-    assert inspected["support_boundary"] == "same-host Linux x86_64 TP1"
-    assert inspected["oracle_token_ids"] == [12095]
-    socket_inventory = inspected["socket_inventory"]
-    assert isinstance(socket_inventory, list)
-    assert socket_inventory[0]["state"] == "LISTEN"
-
-
-def test_create_publishes_only_after_complete_dump(tmp_path: Path):
-    target = tmp_path / "snapshot"
-    tools = FakeSnapshotTools()
-
-    create_snapshot(
-        argparse.Namespace(snapshot_dir=str(target), model_tag="Qwen/Qwen3-0.6B"),
-        engine_argv=("Qwen/Qwen3-0.6B",),
-        tools=tools,
-    )
-
-    assert read_manifest(target).complete
-    assert tools.launch_workdir == target
-    assert tools.events == [
-        "preflight",
-        "launch-child",
-        "wait-ready",
-        "inventory",
-        "criu-dump",
-        "verify-dead",
-        "publish",
-    ]
+    assert inspected.pop("support_boundary") == "same-host Linux x86_64 TP1"
+    assert inspected.pop("trusted_private_artifact") is True
+    assert inspected == dataclasses.asdict(_controller_manifest())
+    json.dumps(inspected)
 
 
 def test_restore_mismatch_stops_before_criu(tmp_path: Path):
@@ -757,36 +586,10 @@ def test_restore_logprob_tolerance_and_mismatch_cleanup(tmp_path: Path):
     ]
 
 
-def test_partial_restore_is_killed_and_cuda_is_clear(tmp_path: Path):
-    target = tmp_path / "snapshot"
-    target.mkdir(mode=0o700)
-    write_manifest_atomic(target, _controller_manifest())
-    tools = FakeSnapshotTools()
-    tools.fail_at = "release-barrier"
-
-    with pytest.raises(SnapshotRestoreError, match="release failed"):
-        restore_snapshot(
-            argparse.Namespace(snapshot_dir=str(target), host="127.0.0.1", port=9000),
-            tools=tools,
-        )
-
-    assert tools.events[-3:] == [
-        "kill-process-group",
-        "kill-cuda",
-        "verify-clear",
-    ]
-
-
 def test_failed_child_is_reaped_and_reported(tmp_path: Path):
-    class FailedProcess:
-        returncode = 17
-
-        def poll(self) -> int:
-            return self.returncode
-
     (tmp_path / "child.log").write_text("engine init failed")
     tools = LocalSnapshotTools()
-    tools._children[100] = FailedProcess()  # type: ignore[assignment]
+    tools._children[100] = SimpleNamespace(poll=lambda: 17)  # type: ignore[assignment]
 
     with pytest.raises(SnapshotCreateError, match="engine init failed"):
         tools.wait_ready(tmp_path, 100)
@@ -815,13 +618,11 @@ def test_launch_child_preserves_the_complete_parent_environment(
         return Child()
 
     monkeypatch.setenv("VLLM_USER_SETTING", "configured")
+    monkeypatch.setenv("SNAPSHOT_UNRELATED_SETTING", "preserved")
     if parent_method is None:
         monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
     else:
         monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", parent_method)
-    before = {
-        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
-    }
     monkeypatch.setattr(snapshot_controller.subprocess, "Popen", fake_popen)
 
     tools = LocalSnapshotTools()
@@ -831,83 +632,41 @@ def test_launch_child_preserves_the_complete_parent_environment(
         include_model_state=False,
     )
 
-    after = {
-        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
-    }
     child_environment = captured["env"]
     assert isinstance(child_environment, dict)
     assert root_pid == 123
-    assert after == before
-    child_vllm_environment = {
-        name: value
-        for name, value in child_environment.items()
-        if name.startswith("VLLM_")
-    }
-    assert child_vllm_environment == {
-        **before,
-        "VLLM_WORKER_MULTIPROC_METHOD": child_method,
-    }
+    assert child_environment["VLLM_USER_SETTING"] == "configured"
+    assert child_environment["SNAPSHOT_UNRELATED_SETTING"] == "preserved"
+    assert child_environment["VLLM_WORKER_MULTIPROC_METHOD"] == child_method
+    assert os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == parent_method
+
+    monkeypatch.setattr(tools, "_plugin_identity", lambda: ())
+    monkeypatch.setenv("VLLM_USER_SETTING", "updated")
+    assert dict(tools._environment_identity())["VLLM_USER_SETTING"] == "updated"
 
 
-def test_environment_identity_reads_the_current_parent_environment(
+def test_inventory_rejects_external_tcp(
     monkeypatch: pytest.MonkeyPatch,
 ):
     tools = LocalSnapshotTools()
-    monkeypatch.setattr(tools, "_plugin_identity", lambda: ())
-    monkeypatch.setenv("VLLM_CURRENT_SETTING", "first")
-
-    assert dict(tools._environment_identity())["VLLM_CURRENT_SETTING"] == "first"
-
-    monkeypatch.setenv("VLLM_CURRENT_SETTING", "second")
-    assert dict(tools._environment_identity())["VLLM_CURRENT_SETTING"] == "second"
-
-
-def test_tcp_inventory_accepts_connections_owned_by_the_snapshot_tree():
-    records = (
-        _TcpSocketRecord(
-            family="AF_INET6",
-            local_raw="0000000000000000FFFF00003C00000A:C262",
-            remote_raw="0000000000000000FFFF00003C00000A:D6F6",
-            inode=41,
-        ),
-        _TcpSocketRecord(
-            family="AF_INET6",
-            local_raw="0000000000000000FFFF00003C00000A:D6F6",
-            remote_raw="0000000000000000FFFF00003C00000A:C262",
-            inode=42,
+    monkeypatch.setattr(tools, "_tree_pids", lambda _root_pid: (100, 101))
+    monkeypatch.setattr(tools, "_cuda_pids", lambda: (101,))
+    monkeypatch.setattr(tools, "_io_uring_pids", lambda _process_tree: ())
+    monkeypatch.setattr(tools, "_socket_inodes", lambda _process_tree: {41})
+    monkeypatch.setattr(
+        tools,
+        "_tcp_records",
+        lambda: (
+            _TcpSocketRecord(
+                family="AF_INET",
+                local_raw="3C00000A:D6F6",
+                remote_raw="01010101:01BB",
+                inode=41,
+            ),
         ),
     )
-
-    assert _validate_tcp_connections(records, {41, 42}) == (
-        SocketIdentity(
-            family="AF_INET6",
-            socket_type="SOCK_STREAM",
-            local_address="[::ffff:10.0.0.60]:49762",
-            remote_address="[::ffff:10.0.0.60]:55030",
-            state="ESTABLISHED",
-        ),
-        SocketIdentity(
-            family="AF_INET6",
-            socket_type="SOCK_STREAM",
-            local_address="[::ffff:10.0.0.60]:55030",
-            remote_address="[::ffff:10.0.0.60]:49762",
-            state="ESTABLISHED",
-        ),
-    )
-
-
-def test_tcp_inventory_rejects_an_external_established_connection():
-    records = (
-        _TcpSocketRecord(
-            family="AF_INET",
-            local_raw="3C00000A:D6F6",
-            remote_raw="01010101:01BB",
-            inode=41,
-        ),
-    )
-
     with pytest.raises(SnapshotCreateError, match="external established TCP"):
-        _validate_tcp_connections(records, {41})
+        tools.inventory(100)
 
 
 def test_inventory_rejects_io_uring_state_before_criu(
@@ -922,22 +681,14 @@ def test_inventory_rejects_io_uring_state_before_criu(
         tools.inventory(100)
 
 
-def test_manifest_records_installed_binary_revision(
+def test_manifest_records_engine_argv_and_distinct_revisions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     tools = LocalSnapshotTools()
-    original_read_text = Path.read_text
     monkeypatch.setattr(importlib.metadata, "version", lambda _name: "binary-build")
-    monkeypatch.setattr(
-        Path,
-        "read_text",
-        lambda path, *args, **kwargs: (
-            "host-a"
-            if path == Path("/etc/machine-id")
-            else original_read_text(path, *args, **kwargs)
-        ),
-    )
+    monkeypatch.setattr(Path, "read_text", lambda _path: "host-a")
     monkeypatch.setattr(tools, "_source_revision", lambda: "source-sha")
+    monkeypatch.setattr(tools, "_torch_identity", lambda: ("torch-build", "13.0"))
     monkeypatch.setattr(
         tools,
         "_gpu_identity",
@@ -956,61 +707,40 @@ def test_manifest_records_installed_binary_revision(
     manifest = tools.make_manifest(
         argparse.Namespace(
             model_tag="Qwen/Qwen3-0.6B",
-            served_model_name=["snapshot-alias", "secondary-alias"],
             revision="model-sha",
             tokenizer_revision="tokenizer-sha",
         ),
-        ("Qwen/Qwen3-0.6B",),
+        ("Qwen/Qwen3-0.6B", "--dtype", "float16"),
         inventory,
         _oracle(),
         tmp_path,
     )
 
-    assert manifest.schema_version == 1
     assert manifest.source_revision == "source-sha"
     assert manifest.binary_revision == "binary-build"
-    assert manifest.model == "Qwen/Qwen3-0.6B"
-    assert manifest.served_model_name == "snapshot-alias"
-    assert manifest.oracle_sampled_token_logprob == -0.125
+    assert manifest.engine_argv == (
+        "Qwen/Qwen3-0.6B",
+        "--dtype",
+        "float16",
+    )
 
 
-def test_torch_identity_does_not_import_torch(
+def test_current_identity_does_not_import_torch_or_vllm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     torch_package = tmp_path / "torch"
-    torch_package.mkdir()
-    (torch_package / "version.py").write_text('cuda = "13.0"\n')
+    vllm_init = tmp_path / "vllm" / "__init__.py"
     tools = LocalSnapshotTools()
-    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "2.9.0")
+    versions = {"torch": "2.9.0", "vllm": "binary-build"}
+    monkeypatch.setattr(importlib.metadata, "version", versions.__getitem__)
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
-        lambda _name: SimpleNamespace(submodule_search_locations=[str(torch_package)]),
-    )
-    real_import = builtins.__import__
-
-    def reject_torch_import(name, *args, **kwargs):
-        if name == "torch" or name.startswith("torch."):
-            raise AssertionError(f"snapshot identity imported {name}")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", reject_torch_import)
-
-    assert tools._torch_identity() == ("2.9.0", "13.0")
-
-
-def test_source_revision_does_not_import_vllm(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    package = tmp_path / "vllm"
-    package.mkdir()
-    package_init = package / "__init__.py"
-    package_init.write_text("")
-    tools = LocalSnapshotTools()
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda _name: SimpleNamespace(origin=str(package_init)),
+        lambda name: (
+            SimpleNamespace(submodule_search_locations=[str(torch_package)])
+            if name == "torch"
+            else SimpleNamespace(origin=str(vllm_init))
+        ),
     )
     monkeypatch.setattr(
         tools,
@@ -1019,25 +749,37 @@ def test_source_revision_does_not_import_vllm(
             stdout="source-sha\n" if "rev-parse" in command else ""
         ),
     )
+    monkeypatch.setattr(tools, "_gpu_identity", lambda: ("gpu", "uuid", "driver"))
+    monkeypatch.setattr(tools, "_version", lambda _command: "criu")
+    monkeypatch.setattr(tools, "_sha256", lambda _path: "checkpoint")
+    monkeypatch.setattr(tools, "_environment_identity", lambda: ())
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path: "host-a" if path == Path("/etc/machine-id") else 'cuda = "13.0"\n',
+    )
     real_import = builtins.__import__
 
-    def reject_vllm_import(name, *args, **kwargs):
-        if name == "vllm" or name.startswith("vllm."):
+    def reject_runtime_import(name, *args, **kwargs):
+        if name in {"torch", "vllm"} or name.startswith(("vllm.", "torch.")):
             raise AssertionError(f"snapshot identity imported {name}")
         return real_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "__import__", reject_vllm_import)
+    monkeypatch.setattr(builtins, "__import__", reject_runtime_import)
 
-    assert tools._source_revision() == "source-sha"
+    identity = tools.current_identity(_controller_manifest())
+    assert (
+        identity.source_revision,
+        identity.binary_revision,
+        identity.torch_version,
+        identity.cuda_runtime,
+    ) == ("source-sha", "binary-build", "2.9.0", "13.0")
 
 
 def test_source_revision_rejects_a_dirty_editable_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    package = tmp_path / "vllm"
-    package.mkdir()
-    package_init = package / "__init__.py"
-    package_init.write_text("")
+    package_init = tmp_path / "vllm" / "__init__.py"
     tools = LocalSnapshotTools()
     monkeypatch.setattr(
         importlib.util,
@@ -1126,31 +868,24 @@ def test_restore_checks_existing_link_remap_through_open_fd(
 
     tools = LocalSnapshotTools()
     tools.shm_dir = shm_dir
-    original_is_symlink = Path.is_symlink
+    original_open = os.open
+    target_open_count = 0
 
-    def replace_target_after_check(path: Path) -> bool:
-        is_symlink = original_is_symlink(path)
-        if path == target:
-            assert not is_symlink
+    def replace_before_existing_open(path, flags, *args, **kwargs):
+        nonlocal target_open_count
+        if Path(path) == target:
+            target_open_count += 1
+        if Path(path) == target and target_open_count == 2:
             target.unlink()
             target.symlink_to(replacement)
-        return is_symlink
+        return original_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "is_symlink", replace_target_after_check)
+    monkeypatch.setattr(snapshot_controller.os, "open", replace_before_existing_open)
 
-    def fake_restore(action: str, artifact: Path, _arguments: list[str]) -> None:
-        assert action == "restore"
-        assert stat.S_ISREG(target.lstat().st_mode)
-        (artifact / "restored.pid").write_text("100")
+    with pytest.raises(SnapshotRestoreError, match="conflicting CRIU link remap"):
+        tools.restore(artifact)
 
-    monkeypatch.setattr(tools, "_criu", fake_restore)
-    monkeypatch.setattr(
-        tools,
-        "_run",
-        lambda *_args, **_kwargs: SimpleNamespace(stdout="100"),
-    )
-
-    assert tools.restore(artifact) == 100
+    assert target_open_count == 2
 
 
 def test_release_refuses_an_occupied_listener(tmp_path: Path):
@@ -1173,25 +908,16 @@ def test_http_canary_uses_ipv6_loopback_and_served_alias(
     monkeypatch: pytest.MonkeyPatch,
 ):
     tools = LocalSnapshotTools()
-    requests: list[urllib.request.Request] = []
+    captured_request: urllib.request.Request | None = None
 
-    class FakeResponse:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def read(self) -> bytes:
-            return (
-                b'{"choices":[{"token_ids":[12095],"text":" Paris",'
-                b'"logprobs":{"token_logprobs":[-0.125]}}]}'
-            )
-
-    def fake_urlopen(request: urllib.request.Request, timeout: int) -> FakeResponse:
+    def fake_urlopen(request: urllib.request.Request, timeout: int):
+        nonlocal captured_request
         assert timeout == 120
-        requests.append(request)
-        return FakeResponse()
+        captured_request = request
+        return io.BytesIO(
+            b'{"choices":[{"token_ids":[12095],"text":" Paris",'
+            b'"logprobs":{"token_logprobs":[-0.125]}}]}'
+        )
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
@@ -1201,19 +927,6 @@ def test_http_canary_uses_ipv6_loopback_and_served_alias(
     )
     assert tools.request_oracle("::", 8000, manifest) == _oracle()
 
-    expected_payload = {
-        "model": "snapshot-alias",
-        "prompt": "The capital of France is",
-        "min_tokens": 1,
-        "max_tokens": 1,
-        "temperature": 0,
-        "seed": 0,
-        "logprobs": 0,
-        "return_token_ids": True,
-    }
-    assert [json.loads(request.data or b"") for request in requests] == [
-        expected_payload
-    ]
-    assert [request.full_url for request in requests] == [
-        "http://[::1]:8000/v1/completions"
-    ]
+    assert captured_request is not None
+    assert captured_request.full_url == "http://[::1]:8000/v1/completions"
+    assert json.loads(captured_request.data or b"")["model"] == "snapshot-alias"

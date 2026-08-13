@@ -146,8 +146,10 @@ class SnapshotTools(Protocol):
         workdir: Path,
     ) -> SnapshotManifest: ...
 
-    def publish(
-        self, workdir: Path, target: Path, manifest: SnapshotManifest
+    def publish(self, workdir: Path, manifest: SnapshotManifest) -> None: ...
+
+    def abort_create(
+        self, root_pid: int, inventory: ProcessInventory | None
     ) -> None: ...
 
     def current_identity(self, manifest: SnapshotManifest) -> SnapshotManifest: ...
@@ -222,11 +224,11 @@ def create_snapshot(
         manifest = toolset.make_manifest(args, child_argv, inventory, oracle, target)
         if not manifest.complete:
             raise SnapshotCreateError("snapshot manifest is incomplete")
-        toolset.publish(target, target, manifest)
+        toolset.publish(target, manifest)
         published = True
     except BaseException:
-        if root_pid is not None and hasattr(toolset, "abort_create"):
-            toolset.abort_create(root_pid, inventory)  # type: ignore[attr-defined]
+        if root_pid is not None:
+            toolset.abort_create(root_pid, inventory)
         raise
     finally:
         if not published and target.exists():
@@ -823,7 +825,7 @@ class LocalSnapshotTools:
             served_model_name=str(served_model_name),
             model_revision=revision,
             tokenizer_revision=tokenizer_revision,
-            engine_args=(("argv", json.dumps(engine_argv)),),
+            engine_argv=engine_argv,
             environment=self._environment_identity(),
             process_tree=inventory.process_tree,
             cuda_holders=inventory.cuda_holders,
@@ -833,11 +835,9 @@ class LocalSnapshotTools:
             oracle_sampled_token_logprob=oracle.sampled_token_logprob,
         )
 
-    def publish(self, workdir: Path, target: Path, manifest: SnapshotManifest) -> None:
-        if workdir != target:
-            raise SnapshotCreateError("snapshot work directory changed before publish")
+    def publish(self, workdir: Path, manifest: SnapshotManifest) -> None:
         write_manifest_atomic(workdir, manifest)
-        parent_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        parent_fd = os.open(workdir.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(parent_fd)
         finally:

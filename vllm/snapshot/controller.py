@@ -8,7 +8,6 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
-import math
 import os
 import platform
 import shutil
@@ -793,9 +792,11 @@ class LocalSnapshotTools:
         tokenizer_revision = str(getattr(args, "tokenizer_revision", None) or revision)
         source_revision = self._source_revision()
         source_model = str(getattr(args, "model_tag", None) or args.model)
-        served_model_name = getattr(args, "served_model_name", None)
-        if isinstance(served_model_name, list):
-            served_model_name = served_model_name[0] if served_model_name else None
+        from vllm.config.model import get_served_model_name
+
+        served_model_name = get_served_model_name(
+            source_model, getattr(args, "served_model_name", None)
+        )
         return SnapshotManifest(
             schema_version=1,
             boundary=(
@@ -819,7 +820,7 @@ class LocalSnapshotTools:
             gpu_name=gpu_name,
             gpu_uuid=gpu_uuid,
             model=source_model,
-            served_model_name=str(served_model_name or source_model),
+            served_model_name=str(served_model_name),
             model_revision=revision,
             tokenizer_revision=tokenizer_revision,
             engine_args=(("argv", json.dumps(engine_argv)),),
@@ -955,6 +956,7 @@ class LocalSnapshotTools:
             {
                 "model": manifest.served_model_name,
                 "prompt": "The capital of France is",
+                "min_tokens": 1,
                 "max_tokens": 1,
                 "temperature": 0,
                 "seed": 0,
@@ -971,24 +973,24 @@ class LocalSnapshotTools:
             body = json.load(response)
         choice = body["choices"][0]
         try:
-            sampled_token_logprob = choice["logprobs"]["token_logprobs"][0]
+            token_ids = tuple(choice["token_ids"])
+            token_logprobs = choice["logprobs"]["token_logprobs"]
+            if len(token_logprobs) != 1:
+                raise ValueError("canary must return exactly one logprob position")
+            oracle = Oracle(
+                token_ids=token_ids,
+                text=choice["text"],
+                sampled_token_logprob=choice["logprobs"]["token_logprobs"][0],
+            )
+        except ValueError as error:
+            raise SnapshotRestoreError(
+                "snapshot HTTP canary must return exactly one finite token logprob"
+            ) from error
         except (IndexError, KeyError, TypeError) as error:
             raise SnapshotRestoreError(
                 "snapshot HTTP canary response is missing sampled token logprob"
             ) from error
-        if (
-            isinstance(sampled_token_logprob, bool)
-            or not isinstance(sampled_token_logprob, (int, float))
-            or not math.isfinite(sampled_token_logprob)
-        ):
-            raise SnapshotRestoreError(
-                "snapshot HTTP canary response has non-finite sampled token logprob"
-            )
-        return Oracle(
-            token_ids=tuple(choice["token_ids"]),
-            text=choice["text"],
-            sampled_token_logprob=float(sampled_token_logprob),
-        )
+        return oracle
 
     def cleanup(self, root_pid: int, manifest: SnapshotManifest) -> None:
         with suppress(ProcessLookupError):

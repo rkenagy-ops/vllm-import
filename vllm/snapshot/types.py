@@ -12,6 +12,8 @@ class Oracle:
     sampled_token_logprob: float
 
     def __post_init__(self) -> None:
+        if len(self.token_ids) != 1:
+            raise ValueError("snapshot oracle must contain exactly one token")
         value = self.sampled_token_logprob
         if (
             isinstance(value, bool)

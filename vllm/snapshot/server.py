@@ -4,7 +4,6 @@
 import argparse
 import asyncio
 import json
-import math
 import os
 import stat
 import sys
@@ -145,29 +144,25 @@ def oracle_from_request_output(request_output: Any) -> Oracle:
     if not candidates:
         raise SnapshotCanaryError("canary generation returned no candidates")
     candidate = candidates[0]
-    token_ids = tuple(candidate.token_ids)
-    if not token_ids:
-        raise SnapshotCanaryError("snapshot canary produced no token")
-    sampled_token_id = token_ids[0]
     try:
+        token_ids = tuple(candidate.token_ids)
+        if len(candidate.logprobs) != 1:
+            raise ValueError("canary must produce exactly one logprob position")
+        (sampled_token_id,) = token_ids
         sampled_token_logprob = candidate.logprobs[0][sampled_token_id].logprob
+        oracle = Oracle(
+            token_ids=token_ids,
+            text=candidate.text,
+            sampled_token_logprob=sampled_token_logprob,
+        )
+    except ValueError as error:
+        raise SnapshotCanaryError(
+            "snapshot canary must produce exactly one finite token logprob"
+        ) from error
     except (AttributeError, IndexError, KeyError, TypeError) as error:
         raise SnapshotCanaryError(
             "snapshot canary did not return sampled token logprob"
         ) from error
-    if (
-        isinstance(sampled_token_logprob, bool)
-        or not isinstance(sampled_token_logprob, (int, float))
-        or not math.isfinite(sampled_token_logprob)
-    ):
-        raise SnapshotCanaryError(
-            "snapshot canary returned non-finite sampled token logprob"
-        )
-    oracle = Oracle(
-        token_ids=token_ids,
-        text=candidate.text,
-        sampled_token_logprob=float(sampled_token_logprob),
-    )
     validate_oracle(oracle)
     return oracle
 

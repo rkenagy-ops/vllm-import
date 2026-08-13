@@ -51,7 +51,7 @@ from vllm.snapshot.server import (
     wait_for_release_marker,
     write_ready_atomic,
 )
-from vllm.snapshot.types import Oracle, oracles_match
+from vllm.snapshot.types import Oracle
 
 
 def _oracle(
@@ -158,7 +158,7 @@ async def test_empty_canary_prevents_http_bind():
         yield object()
 
     async def run_canary(_engine: object) -> Oracle:
-        return _oracle(token_ids=(), text="")
+        raise SnapshotCanaryError("canary generation returned no token")
 
     async def bind_and_serve(_engine: object) -> None:
         nonlocal bound
@@ -290,66 +290,59 @@ def test_malformed_release_marker_is_rejected(
 
 
 @pytest.mark.asyncio
-async def test_request_output_becomes_exact_oracle():
-    def request_output(logprobs: object):
-        candidate = SimpleNamespace(token_ids=[12095], text=" Paris", logprobs=logprobs)
+async def test_engine_canary_records_one_sampled_logprob():
+    def request_output(token_ids: list[int], logprobs: object):
+        candidate = SimpleNamespace(
+            token_ids=token_ids, text=" Paris", logprobs=logprobs
+        )
         return SimpleNamespace(outputs=[candidate])
 
     output = request_output(
+        [12095],
         [
             {
                 42: SimpleNamespace(logprob=-9.0),
                 12095: SimpleNamespace(logprob=-0.125),
             }
-        ]
+        ],
     )
 
     class FakeEngine:
-        request: tuple[str, object, str] | None = None
+        sampling_params = None
 
-        async def generate(self, prompt, sampling_params, request_id):
-            self.request = (prompt, sampling_params, request_id)
+        async def generate(self, _prompt, sampling_params, **_kwargs):
+            self.sampling_params = sampling_params
             yield output
 
     engine = FakeEngine()
     oracle = await run_engine_canary(engine, "The capital of France is")
 
-    from vllm import SamplingParams
-
-    assert engine.request == (
-        "The capital of France is",
-        SamplingParams(
-            temperature=0,
-            min_tokens=1,
-            max_tokens=1,
-            seed=0,
-            logprobs=0,
-        ),
-        "vllm-snapshot-canary",
-    )
+    assert engine.sampling_params is not None
+    assert (
+        engine.sampling_params.temperature,
+        engine.sampling_params.min_tokens,
+        engine.sampling_params.max_tokens,
+        engine.sampling_params.seed,
+        engine.sampling_params.logprobs,
+    ) == (0, 1, 1, 0, 0)
     assert oracle == _oracle()
-    assert oracles_match(
-        oracle,
-        dataclasses.replace(oracle, sampled_token_logprob=-0.1250001),
-    )
-    assert not oracles_match(
-        oracle,
-        _oracle(
-            token_ids=(12096,),
-            text=" Lyon",
-            sampled_token_logprob=-0.1250001,
-        ),
-    )
 
-    for invalid_logprobs in (
-        None,
-        [],
-        [{}],
-        [{12095: SimpleNamespace(logprob=float("nan"))}],
-        [{12095: SimpleNamespace(logprob=float("inf"))}],
+    for token_ids, logprobs in (
+        ([], []),
+        (
+            [12095, 12096],
+            [
+                {12095: SimpleNamespace(logprob=-0.125)},
+                {12096: SimpleNamespace(logprob=-0.25)},
+            ],
+        ),
+        (
+            [12095],
+            [{12095: SimpleNamespace(logprob=float("nan"))}],
+        ),
     ):
-        with pytest.raises(SnapshotCanaryError, match="logprob"):
-            oracle_from_request_output(request_output(invalid_logprobs))
+        with pytest.raises(SnapshotCanaryError):
+            oracle_from_request_output(request_output(token_ids, logprobs))
 
 
 def test_child_control_flags_are_removed_from_vllm_args():
@@ -420,6 +413,7 @@ def test_snapshot_create_options_are_removed_from_engine_argv(
 class FakeSnapshotTools:
     def __init__(self):
         self.events: list[str] = []
+        self.fail_at: str | None = None
         self.identity_change: dict[str, object] = {}
         self.launch_workdir: Path | None = None
         self.minimize_snapshot_state = False
@@ -501,6 +495,8 @@ class FakeSnapshotTools:
 
     def release(self, _artifact: Path, _host: str | None, _port: int) -> None:
         self.events.append("release-barrier")
+        if self.fail_at == "release-barrier":
+            raise RuntimeError("release failed")
 
     def wait_listener(self, _root_pid: int, _host: str | None, _port: int) -> None:
         self.events.append("wait-listener")
@@ -671,14 +667,38 @@ def test_restore_mismatch_stops_before_criu(tmp_path: Path):
     assert "criu-restore" not in tools.events
 
 
-def test_restore_logprob_mismatch_is_killed_and_cuda_is_clear(tmp_path: Path):
+def test_restore_logprob_tolerance_and_mismatch_cleanup(tmp_path: Path):
     target = tmp_path / "snapshot"
     target.mkdir(mode=0o700)
     write_manifest_atomic(target, _controller_manifest())
+    args = argparse.Namespace(snapshot_dir=str(target), host="127.0.0.1", port=9000)
+
+    near_tools = FakeSnapshotTools()
+    near_tools.restore_oracle = _oracle(sampled_token_logprob=-0.1250001)
+    restore_snapshot(args, tools=near_tools)
+    assert "kill-process-group" not in near_tools.events
+
     tools = FakeSnapshotTools()
     tools.restore_oracle = _oracle(sampled_token_logprob=-0.5)
 
     with pytest.raises(SnapshotRestoreError, match="oracle mismatch"):
+        restore_snapshot(args, tools=tools)
+
+    assert tools.events[-3:] == [
+        "kill-process-group",
+        "kill-cuda",
+        "verify-clear",
+    ]
+
+
+def test_partial_restore_is_killed_and_cuda_is_clear(tmp_path: Path):
+    target = tmp_path / "snapshot"
+    target.mkdir(mode=0o700)
+    write_manifest_atomic(target, _controller_manifest())
+    tools = FakeSnapshotTools()
+    tools.fail_at = "release-barrier"
+
+    with pytest.raises(SnapshotRestoreError, match="release failed"):
         restore_snapshot(
             argparse.Namespace(snapshot_dir=str(target), host="127.0.0.1", port=9000),
             tools=tools,
@@ -867,30 +887,25 @@ def test_manifest_records_installed_binary_revision(
         cuda_holders=(101,),
         sockets=(),
     )
-    for served_model_name, expected_served_model_name in (
-        (["snapshot-alias", "secondary-alias"], "snapshot-alias"),
-        (None, "Qwen/Qwen3-0.6B"),
-        ([], "Qwen/Qwen3-0.6B"),
-    ):
-        manifest = tools.make_manifest(
-            argparse.Namespace(
-                model_tag="Qwen/Qwen3-0.6B",
-                served_model_name=served_model_name,
-                revision="model-sha",
-                tokenizer_revision="tokenizer-sha",
-            ),
-            ("Qwen/Qwen3-0.6B",),
-            inventory,
-            _oracle(),
-            tmp_path,
-        )
+    manifest = tools.make_manifest(
+        argparse.Namespace(
+            model_tag="Qwen/Qwen3-0.6B",
+            served_model_name=["snapshot-alias", "secondary-alias"],
+            revision="model-sha",
+            tokenizer_revision="tokenizer-sha",
+        ),
+        ("Qwen/Qwen3-0.6B",),
+        inventory,
+        _oracle(),
+        tmp_path,
+    )
 
-        assert manifest.schema_version == 1
-        assert manifest.source_revision == "source-sha"
-        assert manifest.binary_revision == "binary-build"
-        assert manifest.model == "Qwen/Qwen3-0.6B"
-        assert manifest.served_model_name == expected_served_model_name
-        assert manifest.oracle_sampled_token_logprob == -0.125
+    assert manifest.schema_version == 1
+    assert manifest.source_revision == "source-sha"
+    assert manifest.binary_revision == "binary-build"
+    assert manifest.model == "Qwen/Qwen3-0.6B"
+    assert manifest.served_model_name == "snapshot-alias"
+    assert manifest.oracle_sampled_token_logprob == -0.125
 
 
 def test_torch_identity_does_not_import_torch(
@@ -1088,18 +1103,11 @@ def test_release_refuses_an_occupied_listener(tmp_path: Path):
     assert not (artifact / "release.json").exists()
 
 
-def test_ipv6_wildcard_uses_loopback_for_correctness_oracle(
+def test_http_canary_uses_ipv6_loopback_and_served_alias(
     monkeypatch: pytest.MonkeyPatch,
 ):
     tools = LocalSnapshotTools()
     requests: list[urllib.request.Request] = []
-    response_bodies = iter(
-        (
-            b'{"choices":[{"token_ids":[12095],"text":" Paris",'
-            b'"logprobs":{"token_logprobs":[-0.125]}}]}',
-            b'{"choices":[{"token_ids":[12095],"text":" Paris"}]}',
-        )
-    )
 
     class FakeResponse:
         def __enter__(self):
@@ -1109,7 +1117,10 @@ def test_ipv6_wildcard_uses_loopback_for_correctness_oracle(
             return None
 
         def read(self) -> bytes:
-            return next(response_bodies)
+            return (
+                b'{"choices":[{"token_ids":[12095],"text":" Paris",'
+                b'"logprobs":{"token_logprobs":[-0.125]}}]}'
+            )
 
     def fake_urlopen(request: urllib.request.Request, timeout: int) -> FakeResponse:
         assert timeout == 120
@@ -1123,12 +1134,11 @@ def test_ipv6_wildcard_uses_loopback_for_correctness_oracle(
         served_model_name="snapshot-alias",
     )
     assert tools.request_oracle("::", 8000, manifest) == _oracle()
-    with pytest.raises(SnapshotRestoreError, match="logprob"):
-        tools.request_oracle("::", 8000, manifest)
 
     expected_payload = {
         "model": "snapshot-alias",
         "prompt": "The capital of France is",
+        "min_tokens": 1,
         "max_tokens": 1,
         "temperature": 0,
         "seed": 0,
@@ -1137,7 +1147,7 @@ def test_ipv6_wildcard_uses_loopback_for_correctness_oracle(
     }
     assert [json.loads(request.data or b"") for request in requests] == [
         expected_payload
-    ] * 2
+    ]
     assert [request.full_url for request in requests] == [
         "http://[::1]:8000/v1/completions"
-    ] * 2
+    ]

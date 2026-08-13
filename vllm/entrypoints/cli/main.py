@@ -103,6 +103,11 @@ def _setup_cli_environment() -> None:
 
 
 def _run_cli(argv: list[str]) -> None:
+    if argv[:2] == ["snapshot", "restore"]:
+        snapshot_module = importlib.import_module(_COMMANDS["snapshot"][0])
+        snapshot_module.run_restore_cli(argv[2:])
+        return
+
     if "--omni" in argv:
         _setup_cli_environment()
         if find_spec("vllm_omni") is None:
@@ -140,7 +145,14 @@ def _run_cli(argv: list[str]) -> None:
         selected_name,
         use_flexible_parser=(
             selected_name is not None
-            and not (selected_name == "serve" and is_plain_help(argv))
+            and not (
+                (selected_name == "serve" and is_plain_help(argv))
+                or (
+                    selected_name == "snapshot"
+                    and argv[1:2] != ["create"]
+                    and is_plain_help(argv)
+                )
+            )
         )
         or any(arg.startswith("--help=") for arg in argv),
     )
@@ -149,7 +161,8 @@ def _run_cli(argv: list[str]) -> None:
         selected_command.validate(args)
 
     if hasattr(args, "dispatch_function"):
-        _setup_cli_environment()
+        if args.subparser != "snapshot":
+            _setup_cli_environment()
         args.dispatch_function(args)
     else:
         parser.print_help()

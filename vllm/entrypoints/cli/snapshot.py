@@ -5,11 +5,11 @@ import argparse
 import json
 import os
 import platform
+import sys
 import typing
 from pathlib import Path
 
 from vllm.entrypoints.cli.types import CLISubcommand
-from vllm.entrypoints.openai.cli_args import make_arg_parser
 
 if typing.TYPE_CHECKING:
     from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -54,21 +54,33 @@ def validate_create_args(args: argparse.Namespace) -> None:
 
 def run_create(args: argparse.Namespace) -> None:
     validate_create_args(args)
-    from vllm_bootstrap.snapshot.controller import create_snapshot
+    from vllm.snapshot.controller import create_snapshot
 
     create_snapshot(args)
 
 
 def run_inspect(args: argparse.Namespace) -> None:
-    from vllm_bootstrap.snapshot.manifest import inspect_snapshot
+    from vllm.snapshot.manifest import inspect_snapshot
 
     print(json.dumps(inspect_snapshot(Path(args.snapshot_dir)), indent=2))
 
 
 def run_restore(args: argparse.Namespace) -> None:
-    from vllm_bootstrap.snapshot.controller import restore_snapshot
+    from vllm.snapshot.controller import restore_snapshot
 
     restore_snapshot(args)
+
+
+def _add_restore_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("snapshot_dir")
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=8000)
+
+
+def run_restore_cli(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="vllm snapshot restore")
+    _add_restore_arguments(parser)
+    run_restore(parser.parse_args(argv))
 
 
 class SnapshotSubcommand(CLISubcommand):
@@ -93,7 +105,13 @@ class SnapshotSubcommand(CLISubcommand):
         create_parser = actions.add_parser(
             "create", help="Create a snapshot from an initialized TP1 engine."
         )
-        create_parser = make_arg_parser(create_parser)
+        create_requested = sys.argv[1:3] == ["snapshot", "create"]
+        if create_requested:
+            from vllm.entrypoints.openai.cli_args import make_arg_parser
+
+            create_parser = make_arg_parser(create_parser)
+        else:
+            create_parser.add_argument("model_tag", nargs="?")
         create_parser.add_argument("--snapshot-dir", required=True)
         create_parser.add_argument(
             "--minimize-snapshot-state",
@@ -115,9 +133,7 @@ class SnapshotSubcommand(CLISubcommand):
         restore_parser = actions.add_parser(
             "restore", help="Restore a same-host TP1 snapshot."
         )
-        restore_parser.add_argument("snapshot_dir")
-        restore_parser.add_argument("--host", default=None)
-        restore_parser.add_argument("--port", type=int, default=8000)
+        _add_restore_arguments(restore_parser)
         restore_parser.set_defaults(snapshot_dispatch=run_restore)
 
         return parser

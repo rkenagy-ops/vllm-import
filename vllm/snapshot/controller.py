@@ -24,8 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
-from vllm_bootstrap.snapshot import snapshot_environment
-from vllm_bootstrap.snapshot.manifest import (
+from vllm.snapshot.manifest import (
     SnapshotCompatibilityError,
     SnapshotManifest,
     SocketIdentity,
@@ -33,7 +32,7 @@ from vllm_bootstrap.snapshot.manifest import (
     validate_identity,
     write_manifest_atomic,
 )
-from vllm_bootstrap.snapshot.types import Oracle
+from vllm.snapshot.types import Oracle
 
 
 class SnapshotCreateError(RuntimeError):
@@ -240,7 +239,7 @@ def restore_snapshot(
     artifact = Path(args.snapshot_dir).absolute()
     toolset = tools or LocalSnapshotTools()
     toolset.preflight("restore", artifact)
-    from vllm_bootstrap.snapshot.manifest import read_manifest
+    from vllm.snapshot.manifest import read_manifest
 
     manifest = read_manifest(artifact)
     if not manifest.complete:
@@ -341,9 +340,12 @@ class LocalSnapshotTools:
             "--",
             *engine_argv,
         ]
+        child_environment = os.environ.copy()
+        child_environment["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
         process = subprocess.Popen(
             command,
             cwd=workdir,
+            env=child_environment,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -766,7 +768,7 @@ class LocalSnapshotTools:
         selected = tuple(
             sorted(
                 (key, value)
-                for key, value in snapshot_environment().items()
+                for key, value in os.environ.items()
                 if key.startswith(prefixes) and key not in {"VLLM_SNAPSHOT_TIMEOUT_S"}
             )
         )

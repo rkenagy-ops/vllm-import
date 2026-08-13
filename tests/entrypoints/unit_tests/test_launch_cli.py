@@ -3,17 +3,20 @@
 """Unit tests for vLLM CLI subcommands."""
 
 import argparse
-import builtins
 import importlib
 import json
 import os
 import subprocess
 import sys
-import types
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from vllm.entrypoints.cli import snapshot as snapshot_cli
 from vllm.entrypoints.cli.launch import (
@@ -212,20 +215,47 @@ def test_cli_main_accepts_explicit_argv_without_mutating_sys_argv():
     assert sys.argv == original_argv
 
 
-def test_snapshot_dispatch_uses_cli_environment_setup(monkeypatch):
+def test_snapshot_actions_preserve_the_complete_vllm_environment(monkeypatch):
     from vllm.entrypoints.cli import main as cli_main
 
-    calls = []
+    calls: list[str] = []
     monkeypatch.setattr(
-        cli_main, "_setup_cli_environment", lambda: calls.append("setup")
+        cli_main,
+        "_setup_cli_environment",
+        lambda: os.environ.__setitem__("VLLM_UNEXPECTED_SETUP", "1"),
+    )
+    monkeypatch.setattr(
+        snapshot_cli, "run_create", lambda _args: calls.append("create")
     )
     monkeypatch.setattr(
         snapshot_cli, "run_inspect", lambda _args: calls.append("inspect")
     )
+    monkeypatch.setattr(
+        snapshot_cli, "run_restore", lambda _args: calls.append("restore")
+    )
+    monkeypatch.setenv("VLLM_USER_SETTING", "configured")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    before = {
+        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
+    }
 
+    cli_main.main(
+        [
+            "snapshot",
+            "create",
+            "Qwen/Qwen3-0.6B",
+            "--snapshot-dir",
+            "/tmp/vllm-snapshot",
+        ]
+    )
     cli_main.main(["snapshot", "inspect", "/tmp/vllm-snapshot"])
+    cli_main.main(["snapshot", "restore", "/tmp/vllm-snapshot"])
 
-    assert calls == ["setup", "inspect"]
+    after = {
+        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
+    }
+    assert calls == ["create", "inspect", "restore"]
+    assert after == before
 
 
 def test_rust_bench_sets_up_cli_environment_before_exec(monkeypatch):
@@ -276,124 +306,122 @@ assert os.environ["TORCHINDUCTOR_COMPILE_THREADS"] == "1"
         assert result.returncode == 0, f"{runtime_import}\n{result.stderr}"
 
 
-def test_vllm_entry_point_uses_bundled_bootstrap_package():
+def test_vllm_entry_point_and_package_discovery_use_vllm_namespace():
     from setuptools import find_packages
-    from setuptools.config.pyprojecttoml import read_configuration
 
     repository_root = Path(__file__).parents[3]
-    configuration = read_configuration(repository_root / "pyproject.toml", expand=False)
+    configuration = tomllib.loads((repository_root / "pyproject.toml").read_text())
     entry_point = configuration["project"]["scripts"]["vllm"]
-    assert entry_point == "vllm_bootstrap.main:main"
+    assert entry_point == "vllm.entrypoints.cli.main:main"
 
     package_find = configuration["tool"]["setuptools"]["packages"]["find"]
     packages = find_packages(
         where=repository_root / package_find["where"][0],
         include=package_find["include"],
     )
-    assert "vllm_bootstrap" in packages
-    assert "vllm_cli" not in packages
-    entry_point_module = importlib.import_module(entry_point.partition(":")[0])
-    assert entry_point_module.__file__ is not None
-    assert Path(entry_point_module.__file__).resolve() == (
-        repository_root / "vllm_bootstrap" / "main.py"
+    assert "vllm.snapshot" in packages
+    assert not any(package.startswith("vllm_bootstrap") for package in packages)
+    assert not (repository_root / "vllm_bootstrap").exists()
+
+    module_name, _, attribute = entry_point.partition(":")
+    assert callable(getattr(importlib.import_module(module_name), attribute))
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import vllm.snapshot; "
+            "assert not {'torch', 'vllm.snapshot.controller', "
+            "'vllm.snapshot.manifest', 'vllm.snapshot.server', "
+            "'vllm.snapshot.types'}.intersection(sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
     )
+    assert result.returncode == 0, result.stderr
 
 
 def parse_snapshot(*argv: str):
-    parser = FlexibleArgumentParser()
-    subparsers = parser.add_subparsers(dest="subparser", required=True)
-    snapshot_cli.SnapshotSubcommand().subparser_init(subparsers)
-    return parser.parse_args(["snapshot", *argv])
+    with patch.object(sys, "argv", ["vllm", "snapshot", *argv]):
+        parser = FlexibleArgumentParser()
+        subparsers = parser.add_subparsers(dest="subparser", required=True)
+        snapshot_cli.SnapshotSubcommand().subparser_init(subparsers)
+        return parser.parse_args(["snapshot", *argv])
 
 
-def test_snapshot_restore_dispatches_without_runtime_imports(monkeypatch):
-    dispatched: list[list[str]] = []
-    snapshot_module = types.ModuleType("vllm_bootstrap.snapshot")
-    snapshot_module.capture_snapshot_environment = lambda _env: None  # type: ignore[attr-defined]
-    snapshot_module.main = lambda argv: dispatched.append(argv)  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "vllm_bootstrap.snapshot", snapshot_module)
+def test_only_snapshot_restore_bypasses_the_general_parser(monkeypatch):
+    from vllm.entrypoints.cli import main as cli_main
 
-    real_import = builtins.__import__
+    calls: list[tuple[str, list[str]]] = []
+    real_build_parser = cli_main._build_parser
 
-    def reject_runtime_import(name, *args, **kwargs):
-        if name == "vllm" or name.startswith("vllm.") or name == "torch":
-            raise AssertionError(f"lightweight restore imported {name}")
-        return real_import(name, *args, **kwargs)
+    def build_parser(selected_name: str | None, use_flexible_parser: bool = False):
+        calls.append(("parser", [selected_name or ""]))
+        return real_build_parser(selected_name, use_flexible_parser)
 
-    monkeypatch.setattr(builtins, "__import__", reject_runtime_import)
-
-    from vllm_bootstrap.main import main
-
-    main(["snapshot", "restore", "/tmp/qwen-snapshot"])
-
-    assert dispatched == [["restore", "/tmp/qwen-snapshot"]]
-
-
-def test_non_snapshot_commands_use_the_existing_vllm_cli(monkeypatch):
-    received_argv: list[list[str]] = []
-
-    def fake_vllm_main() -> None:
-        received_argv.append(sys.argv.copy())
-
-    monkeypatch.setattr("vllm.entrypoints.cli.main.main", fake_vllm_main)
-
-    from vllm_bootstrap.main import main
-
-    main(["serve", "Qwen/Qwen3-0.6B"])
-
-    assert received_argv == [
-        [sys.argv[0], "serve", "Qwen/Qwen3-0.6B"],
-    ]
-
-
-def test_snapshot_environment_is_captured_before_runtime_imports(monkeypatch):
-    from vllm_bootstrap.snapshot import (
-        capture_snapshot_environment,
-        snapshot_environment,
+    monkeypatch.setattr(cli_main, "_build_parser", build_parser)
+    monkeypatch.setattr(
+        snapshot_cli,
+        "run_restore_cli",
+        lambda argv: calls.append(("restore", argv)),
     )
+    monkeypatch.setattr(snapshot_cli, "run_create", lambda _args: None)
+    monkeypatch.setattr(snapshot_cli, "run_inspect", lambda _args: None)
 
-    prior_environment = snapshot_environment()
-    monkeypatch.setenv("VLLM_USER_SETTING", "configured")
-    monkeypatch.delenv("TRITON_CACHE_AUTOTUNING", raising=False)
-
-    def fake_vllm_main() -> None:
-        os.environ["TRITON_CACHE_AUTOTUNING"] = "1"
-
-    monkeypatch.setattr("vllm.entrypoints.cli.main.main", fake_vllm_main)
-
-    from vllm_bootstrap.main import main
-
-    try:
-        main(["snapshot", "create", "Qwen/Qwen3-0.6B"])
-
-        assert snapshot_environment()["VLLM_USER_SETTING"] == "configured"
-        assert "TRITON_CACHE_AUTOTUNING" not in snapshot_environment()
-    finally:
-        capture_snapshot_environment(prior_environment)
-
-
-def test_snapshot_restore_parser_stays_lightweight(monkeypatch, tmp_path: Path):
-    from vllm_bootstrap.snapshot import cli
-
-    restored: list[argparse.Namespace] = []
-    monkeypatch.setattr(cli, "restore_snapshot", restored.append)
-    artifact = tmp_path / "snapshot"
-
-    cli.main(
+    cli_main.main(["snapshot", "restore", "/tmp/qwen-snapshot"])
+    cli_main.main(
         [
-            "restore",
-            str(artifact),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "9000",
+            "snapshot",
+            "create",
+            "Qwen/Qwen3-0.6B",
+            "--snapshot-dir",
+            "/tmp/qwen-snapshot",
         ]
     )
+    cli_main.main(["snapshot", "inspect", "/tmp/qwen-snapshot"])
 
-    assert len(restored) == 1
-    assert restored[0].snapshot_dir == str(artifact)
-    assert restored[0].host == "127.0.0.1"
-    assert restored[0].port == 9000
+    assert calls[0] == ("restore", ["/tmp/qwen-snapshot"])
+    assert calls[1][0] == "parser"
+    assert calls[2][0] == "parser"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["snapshot", "--help"],
+        ["snapshot", "inspect", "--help"],
+        ["snapshot", "restore", "--help"],
+    ],
+)
+def test_snapshot_help_stays_stdlib_light(argv: list[str]):
+    runtime_modules = {
+        "torch",
+        "uvloop",
+        "vllm.entrypoints.openai.cli_args",
+        "vllm.snapshot.controller",
+        "vllm.snapshot.server",
+        "vllm.v1.worker.gpu_model_runner",
+    }
+
+    stdout, loaded = _run_cli_module_probe(argv, runtime_modules)
+
+    assert "snapshot" in stdout.lower()
+    assert loaded == set()
+
+
+def test_snapshot_create_help_uses_canonical_engine_parser():
+    stdout, loaded = _run_cli_module_probe(
+        ["snapshot", "create", "--help"],
+        {
+            "torch",
+            "vllm.entrypoints.openai.cli_args",
+            "vllm.snapshot.controller",
+            "vllm.snapshot.server",
+        },
+    )
+
+    assert "--tensor-parallel-size" in stdout
+    assert loaded == {"torch", "vllm.entrypoints.openai.cli_args"}
 
 
 def test_snapshot_help_is_registered():

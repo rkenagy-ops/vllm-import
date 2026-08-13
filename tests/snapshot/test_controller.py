@@ -7,6 +7,7 @@ import dataclasses
 import importlib.metadata
 import importlib.util
 import json
+import os
 import socket
 import stat
 import urllib.request
@@ -16,6 +17,28 @@ from types import SimpleNamespace
 
 import pytest
 
+import vllm.snapshot.controller as snapshot_controller
+from vllm.snapshot.controller import (
+    LocalSnapshotTools,
+    ProcessInventory,
+    SnapshotCreateError,
+    SnapshotRestoreError,
+    _TcpSocketRecord,
+    _validate_tcp_connections,
+    create_snapshot,
+    restore_snapshot,
+)
+from vllm.snapshot.manifest import (
+    SnapshotCompatibilityError,
+    SnapshotManifest,
+    SnapshotSecurityError,
+    SocketIdentity,
+    inspect_snapshot,
+    read_manifest,
+    validate_artifact_root,
+    validate_identity,
+    write_manifest_atomic,
+)
 from vllm.snapshot.server import (
     ListenerConfig,
     Oracle,
@@ -27,23 +50,6 @@ from vllm.snapshot.server import (
     run_snapshot_child,
     wait_for_release_marker,
     write_ready_atomic,
-)
-from vllm_bootstrap.snapshot.controller import (
-    LocalSnapshotTools,
-    ProcessInventory,
-    SnapshotCreateError,
-    SnapshotRestoreError,
-    _TcpSocketRecord,
-    _validate_tcp_connections,
-    create_snapshot,
-    restore_snapshot,
-)
-from vllm_bootstrap.snapshot.manifest import (
-    SnapshotCompatibilityError,
-    SnapshotManifest,
-    SocketIdentity,
-    read_manifest,
-    write_manifest_atomic,
 )
 
 
@@ -477,6 +483,104 @@ def _controller_manifest(**changes: object) -> SnapshotManifest:
     return dataclasses.replace(manifest, **changes)
 
 
+def test_manifest_round_trip_is_private(tmp_path: Path):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    manifest = _controller_manifest()
+
+    write_manifest_atomic(artifact, manifest)
+
+    assert read_manifest(artifact) == manifest
+    assert stat.S_IMODE((artifact / "manifest.json").stat().st_mode) == 0o600
+
+
+def test_identity_mismatch_names_field():
+    expected = _controller_manifest()
+    actual = dataclasses.replace(expected, model_revision="different-model-sha")
+
+    with pytest.raises(SnapshotCompatibilityError, match="model_revision"):
+        validate_identity(expected, actual)
+
+
+def test_recording_metadata_does_not_change_identity():
+    expected = _controller_manifest()
+    actual = dataclasses.replace(
+        expected,
+        created_at="2026-08-07T00:00:00Z",
+        artifact_bytes=9999,
+    )
+
+    validate_identity(expected, actual)
+
+
+def test_symlink_artifact_is_rejected(tmp_path: Path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(SnapshotSecurityError, match="symlink"):
+        validate_artifact_root(linked, creating=False)
+
+
+def test_world_writable_parent_is_rejected(tmp_path: Path):
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+
+    with pytest.raises(SnapshotSecurityError, match="world-writable"):
+        validate_artifact_root(unsafe / "snapshot", creating=True)
+
+
+def test_manifest_writer_refuses_existing_symlink(tmp_path: Path):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    target = tmp_path / "target.json"
+    target.write_text("not a manifest")
+    (artifact / "manifest.json").symlink_to(target)
+
+    with pytest.raises(SnapshotSecurityError, match="already exists"):
+        write_manifest_atomic(artifact, _controller_manifest())
+
+
+def test_inspect_is_json_safe(tmp_path: Path):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    write_manifest_atomic(
+        artifact,
+        _controller_manifest(
+            socket_inventory=(
+                SocketIdentity(
+                    family="AF_UNIX",
+                    socket_type="SOCK_STREAM",
+                    local_address="/tmp/vllm.sock",
+                    remote_address=None,
+                    state="LISTEN",
+                ),
+            )
+        ),
+    )
+
+    inspected = inspect_snapshot(artifact)
+
+    assert inspected["complete"] is True
+    assert inspected["support_boundary"] == "same-host Linux x86_64 TP1"
+    assert inspected["oracle_token_ids"] == [12095]
+    socket_inventory = inspected["socket_inventory"]
+    assert isinstance(socket_inventory, list)
+    assert socket_inventory[0]["state"] == "LISTEN"
+
+
+def test_manifest_temp_file_is_not_left_behind(tmp_path: Path):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+
+    write_manifest_atomic(artifact, _controller_manifest())
+
+    assert not (artifact / "manifest.json.tmp").exists()
+    assert os.listdir(artifact) == ["manifest.json"]
+
+
 def test_create_publishes_only_after_complete_dump(tmp_path: Path):
     target = tmp_path / "snapshot"
     tools = FakeSnapshotTools()
@@ -551,6 +655,65 @@ def test_failed_child_is_reaped_and_reported(tmp_path: Path):
         tools.wait_ready(tmp_path, 100)
 
     assert 100 not in tools._children
+
+
+def test_launch_child_sets_spawn_only_in_a_copied_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    captured: dict[str, object] = {}
+
+    class Child:
+        pid = 123
+
+    def fake_popen(command: list[str], **kwargs: object) -> Child:
+        captured["command"] = command
+        captured.update(kwargs)
+        return Child()
+
+    monkeypatch.setenv("VLLM_USER_SETTING", "configured")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    before = {
+        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
+    }
+    monkeypatch.setattr(snapshot_controller.subprocess, "Popen", fake_popen)
+
+    tools = LocalSnapshotTools()
+    root_pid = tools.launch_child(
+        tmp_path,
+        ("Qwen/Qwen3-0.6B",),
+        minimize_snapshot_state=False,
+    )
+
+    after = {
+        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
+    }
+    child_environment = captured["env"]
+    assert isinstance(child_environment, dict)
+    assert root_pid == 123
+    assert after == before
+    child_vllm_environment = {
+        name: value
+        for name, value in child_environment.items()
+        if name.startswith("VLLM_")
+    }
+    assert child_vllm_environment == {
+        **before,
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+    }
+
+
+def test_environment_identity_reads_the_current_parent_environment(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tools = LocalSnapshotTools()
+    monkeypatch.setattr(tools, "_plugin_identity", lambda: ())
+    environment = {"VLLM_CURRENT_SETTING": "first"}
+    monkeypatch.setattr(snapshot_controller, "os", SimpleNamespace(environ=environment))
+
+    assert tools._environment_identity() == (("VLLM_CURRENT_SETTING", "first"),)
+
+    environment["VLLM_CURRENT_SETTING"] = "second"
+    assert tools._environment_identity() == (("VLLM_CURRENT_SETTING", "second"),)
 
 
 def test_tcp_inventory_accepts_connections_owned_by_the_snapshot_tree():

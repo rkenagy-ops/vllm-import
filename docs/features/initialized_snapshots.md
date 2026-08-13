@@ -2,9 +2,10 @@
 
 Initialized engine snapshots are an experimental way to trade local disk space
 and host privileges for a faster vLLM activation. Snapshot creation initializes
-the engine and verifies deterministic generation before CRIU captures the
+the engine and records deterministic generation output before CRIU captures the
 process tree and CUDA state. Restore validates the saved environment, restores
-the engine, binds the HTTP server, and verifies the same token before returning.
+the engine, binds the HTTP server, and reproduces the recorded token and sampled
+token log probability before returning.
 
 This path is intended for repeatedly activating the same model and engine
 configuration on the same machine. It is not a portable model artifact.
@@ -55,7 +56,7 @@ vllm snapshot create Qwen/Qwen3-0.6B \
   --max-model-len 512
 ```
 
-The command initializes the engine and runs a correctness canary. In the
+The command initializes the engine and records a restore-fidelity canary. In the
 default compact mode, it then releases the model-weight and KV-cache
 allocations, reloads them, reruns the canary, and requires the result to match
 before releasing those allocations again for capture. The artifact is
@@ -75,8 +76,8 @@ Compact mode is the default. It reloads weights from the recorded model files
 and recreates the KV cache after restore, before binding the HTTP server. Those
 model files must remain available for every restore.
 
-Use the full-state escape hatch `--include-model-state` when restore must be
-independent of the model files or compact rehearsal fails:
+Use the full-state escape hatch `--include-model-state` when restore should avoid
+reloading model weights from those files or compact rehearsal fails:
 
 ```bash
 vllm snapshot create Qwen/Qwen3-0.6B \
@@ -99,8 +100,8 @@ target deployment.
 Compact mode has been validated on dense float16 TP1 models. Other model
 formats depend on their existing sleep level 2 weight-reload support and have
 not been validated by this snapshot path. The restore command checks the first
-generated token against the snapshot canary and tears down the restored process
-tree if the result differs.
+generated token and sampled-token log probability against the snapshot canary
+and tears down the restored process tree if the result differs.
 
 ## Inspect a snapshot
 
@@ -112,7 +113,7 @@ vllm snapshot inspect /var/lib/vllm/snapshots/qwen3-0.6b
 
 The JSON output includes the source and binary revisions, model revision,
 Python and CUDA environment, GPU identity, snapshot size, process inventory,
-and expected canary token.
+and recorded canary token and log probability.
 
 ## Restore a snapshot
 
@@ -125,9 +126,9 @@ vllm snapshot restore /var/lib/vllm/snapshots/qwen3-0.6b \
 Restore fails before CRIU runs if the saved identity does not match the current
 host. It does not silently fall back to ordinary startup. After CRIU restores
 the process tree, vLLM releases the saved engine to bind the requested HTTP
-address and checks the first generated token against the snapshot canary. The
-command returns only after that check passes. The restored API server continues
-to run as a detached process.
+address and checks the first generated token and sampled-token log probability
+against the snapshot canary. The command returns only after that check passes.
+The restored API server continues to run as a detached process.
 
 The same artifact may be restored again after the previous restored process
 tree has stopped. Concurrent restores of one artifact are not supported.
@@ -148,8 +149,7 @@ tree has stopped. Concurrent restores of one artifact are not supported.
 - A snapshot can include application secrets or request state present in the
   process. Build it before serving user traffic and protect it like model
   weights and process memory.
-- The tested configuration disables usage reporting during snapshot creation.
-  Any feature that opens an external connection must close it before capture.
+- Any feature that opens an external connection must close it before capture.
 
 For a lower-complexity option that retains a live process, see
 [Sleep mode](sleep_mode.md). Sleep mode and initialized snapshots retain

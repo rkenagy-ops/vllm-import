@@ -37,6 +37,9 @@ Snapshots currently require all of the following:
   the default, so the recorded model files must remain available for weight
   reload after restore. `--include-model-state` captures the initialized model
   and KV state instead.
+- Compact capture requires a remote model ID and an immutable 40-character
+  `--revision`. Use `--include-model-state` for local model directories or
+  mutable revisions.
 
 Set `CRIU_CUDA_PLUGIN_DIR` to the directory containing `cuda_plugin.so`:
 
@@ -77,7 +80,8 @@ and recreates the KV cache after restore, before binding the HTTP server. Those
 model files must remain available for every restore.
 
 Use the full-state escape hatch `--include-model-state` when restore should avoid
-reloading model weights from those files or compact rehearsal fails:
+reloading model weights from those files, the model source is local or mutable,
+or compact rehearsal fails:
 
 ```bash
 vllm snapshot create Qwen/Qwen3-0.6B \

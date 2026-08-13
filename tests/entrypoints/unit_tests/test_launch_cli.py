@@ -20,6 +20,7 @@ from vllm.entrypoints.cli.launch import (
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 _MODULE_REPORT_PREFIX = "__VLLM_MODULES__="
+_MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
 _CLI_COMMAND_MODULES = {
     "vllm.entrypoints.cli.benchmark.main",
     "vllm.entrypoints.cli.collect_env",
@@ -347,29 +348,53 @@ def test_snapshot_create_parses_model_directory_and_include_state():
     assert parse_snapshot(*base_args, "--include-model-state").include_model_state
 
 
-def test_create_rejects_tp2():
-    args = parse_snapshot(
+def test_create_rejects_multi_worker_topology():
+    for option, message in (
+        ("--tensor-parallel-size", "tensor parallel size 1"),
+        ("--prefill-context-parallel-size", "prefill context parallel size 1"),
+    ):
+        args = parse_snapshot(
+            "create",
+            "Qwen/Qwen3-0.6B",
+            "--snapshot-dir",
+            "/tmp/qwen-snapshot",
+            "--revision",
+            _MODEL_REVISION,
+            option,
+            "2",
+        )
+
+        with pytest.raises(ValueError, match=message):
+            snapshot_cli.validate_create_args(args)
+
+
+def test_compact_create_requires_immutable_remote_model(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    local_model = tmp_path / "model"
+    local_model.mkdir()
+    invalid_sources = (
+        ("Qwen/Qwen3-0.6B", None),
+        ("Qwen/Qwen3-0.6B", "main"),
+        (str(local_model), _MODEL_REVISION),
+    )
+    for model, revision in invalid_sources:
+        argv = ["create", model, "--snapshot-dir", "/tmp/qwen-snapshot"]
+        if revision is not None:
+            argv.extend(("--revision", revision))
+        with pytest.raises(ValueError, match="immutable remote model"):
+            snapshot_cli.validate_create_args(parse_snapshot(*argv))
+
+    monkeypatch.setattr(snapshot_cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(snapshot_cli.platform, "machine", lambda: "x86_64")
+    full_state = parse_snapshot(
         "create",
-        "Qwen/Qwen3-0.6B",
+        str(local_model),
         "--snapshot-dir",
         "/tmp/qwen-snapshot",
-        "--revision",
-        "model-sha",
-        "--tensor-parallel-size",
-        "2",
+        "--include-model-state",
     )
-
-    with pytest.raises(ValueError, match="tensor parallel size 1"):
-        snapshot_cli.validate_create_args(args)
-
-
-def test_create_requires_pinned_model_revision():
-    args = parse_snapshot(
-        "create", "Qwen/Qwen3-0.6B", "--snapshot-dir", "/tmp/qwen-snapshot"
-    )
-
-    with pytest.raises(ValueError, match="--revision"):
-        snapshot_cli.validate_create_args(args)
+    snapshot_cli.validate_create_args(full_state)
 
 
 @pytest.mark.parametrize(
@@ -400,7 +425,7 @@ def test_create_rejects_unsupported_runtime_features(
         "--snapshot-dir",
         "/tmp/qwen-snapshot",
         "--revision",
-        "model-sha",
+        _MODEL_REVISION,
         *extra_args,
     )
 
@@ -422,7 +447,7 @@ def test_create_rejects_environment_api_key(monkeypatch: pytest.MonkeyPatch):
         "--snapshot-dir",
         "/tmp/qwen-snapshot",
         "--revision",
-        "model-sha",
+        _MODEL_REVISION,
     )
 
     with pytest.raises(ValueError, match="API authentication"):

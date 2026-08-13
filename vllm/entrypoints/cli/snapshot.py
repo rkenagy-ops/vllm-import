@@ -18,14 +18,29 @@ else:
 
 
 def validate_create_args(args: argparse.Namespace) -> None:
-    if not args.revision:
-        raise ValueError("snapshot create requires an explicit --revision")
+    include_model_state = bool(getattr(args, "include_model_state", False))
+    model = str(getattr(args, "model_tag", None) or args.model)
+    revision = str(getattr(args, "revision", None) or "")
+    if not include_model_state and (
+        Path(model).exists()
+        or len(revision) != 40
+        or any(character not in "0123456789abcdefABCDEF" for character in revision)
+    ):
+        raise ValueError(
+            "snapshot create compact mode requires an immutable remote model "
+            "and 40-character --revision; use --include-model-state for local "
+            "or mutable sources"
+        )
     if args.tensor_parallel_size != 1:
         raise ValueError("snapshot create currently requires tensor parallel size 1")
     if args.pipeline_parallel_size != 1:
         raise ValueError("snapshot create currently requires pipeline parallel size 1")
     if args.data_parallel_size != 1:
         raise ValueError("snapshot create currently requires data parallel size 1")
+    if args.prefill_context_parallel_size != 1:
+        raise ValueError(
+            "snapshot create currently requires prefill context parallel size 1"
+        )
     if args.api_server_count not in (None, 1):
         raise ValueError("snapshot create currently supports one API server")
     if args.grpc:
@@ -49,7 +64,7 @@ def validate_create_args(args: argparse.Namespace) -> None:
     if args.middleware:
         raise ValueError("snapshot create does not support custom middleware")
     if (
-        not getattr(args, "include_model_state", False)
+        not include_model_state
         and getattr(args, "speculative_config", None) is not None
     ):
         raise ValueError(

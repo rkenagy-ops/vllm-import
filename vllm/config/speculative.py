@@ -3,7 +3,7 @@
 
 import copy
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
@@ -80,6 +80,10 @@ SpeculativeMethod = Literal[
 RejectionSampleMethod = Literal["standard", "synthetic", "block"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
 
+_MODEL_FREE_METHODS = frozenset(
+    ("extract_hidden_states", "ngram", "ngram_gpu", "suffix")
+)
+
 
 @config
 class SpeculativeConfig:
@@ -92,13 +96,12 @@ class SpeculativeConfig:
     """The number of speculative tokens, if provided. It will default to the
     number in the draft model config if present, otherwise, it is required."""
     model: str | None = None
-    """The name of the draft model, eagle head, or additional weights, if
-    provided."""
+    """The external draft model, eagle head, additional weights, or custom
+    proposer path, if required by the selected method."""
     method: SpeculativeMethod | None = None
-    """The name of the speculative method to use. If users provide and set the
-    `model` param, the speculative method type will be detected automatically
-    if possible, if `model` param is not provided, the method name must be
-    provided.
+    """The name of the speculative method to use. This must be provided in an
+    explicit speculative configuration. Known checkpoint formats may populate
+    it from a method declaration in their schema.
 
     If using `ngram` method, the related configuration `prompt_lookup_max` and
     `prompt_lookup_min` should be considered."""
@@ -340,6 +343,7 @@ class SpeculativeConfig:
 
     @staticmethod
     def hf_config_override(hf_config: PretrainedConfig) -> PretrainedConfig:
+        """Normalize a checkpoint config for an MTP-backed draft loader."""
         initial_architecture = hf_config.architectures[0]
         if hf_config.model_type == "dots3_note":
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
@@ -611,9 +615,6 @@ class SpeculativeConfig:
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
             hf_config.update({"n_predict": n_predict, "architectures": ["Step3p5MTP"]})
 
-        if initial_architecture == "MistralLarge3ForCausalLM":
-            hf_config.update({"architectures": ["EagleMistralLarge3ForCausalLM"]})
-
         if hf_config.model_type == "hy_v3":
             hf_config.model_type = "hy_v3_mtp"
             n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
@@ -685,18 +686,76 @@ class SpeculativeConfig:
         return hf_config
 
     @staticmethod
+    def eagle_hf_config_override(
+        hf_config: PretrainedConfig,
+    ) -> PretrainedConfig:
+        initial_architecture = hf_config.architectures[0]
+        hf_config = SpeculativeConfig.hf_config_override(hf_config)
+        if initial_architecture == "MistralLarge3ForCausalLM":
+            hf_config.update({"architectures": ["EagleMistralLarge3ForCausalLM"]})
+        return hf_config
+
+    @staticmethod
+    def identity_hf_config_override(
+        hf_config: PretrainedConfig,
+    ) -> PretrainedConfig:
+        return hf_config
+
+    @staticmethod
+    def dspark_hf_config_override(
+        hf_config: PretrainedConfig,
+    ) -> PretrainedConfig:
+        if hf_config.model_type == "deepseek_v4":
+            updates: dict[str, Any] = {"architectures": ["DSparkDraftModel"]}
+            if (
+                block_size := getattr(hf_config, "dspark_block_size", None)
+            ) is not None:
+                updates["n_predict"] = block_size
+            hf_config.update(updates)
+        return hf_config
+
+    @staticmethod
+    def _tokens_from_draft_block_size(
+        method: SpeculativeMethod,
+        hf_config: PretrainedConfig,
+    ) -> int | None:
+        """Return the checkpoint's default proposal count for block drafters."""
+        if method not in ("dflash", "dspark"):
+            return None
+        dflash_config = getattr(hf_config, "dflash_config", None)
+        if isinstance(dflash_config, Mapping):
+            block_size = dflash_config.get("block_size")
+        else:
+            block_size = getattr(dflash_config, "block_size", None)
+        if block_size is None:
+            block_size = getattr(hf_config, "block_size", None)
+        if not isinstance(block_size, int) or isinstance(block_size, bool):
+            return None
+        if method == "dflash":
+            tokens = block_size - 1
+        else:
+            sample_from_anchor = getattr(hf_config, "sample_from_anchor", True)
+            tokens = block_size if sample_from_anchor else block_size - 1
+        return tokens if tokens > 0 else None
+
+    @staticmethod
     def _apply_composed_hf_override(
+        draft_hf_override: Callable[[PretrainedConfig], PretrainedConfig],
         target_hf_overrides: Callable[[PretrainedConfig], PretrainedConfig],
         hf_config: PretrainedConfig,
     ) -> PretrainedConfig:
-        hf_config = SpeculativeConfig.hf_config_override(hf_config)
+        hf_config = draft_hf_override(hf_config)
         return target_hf_overrides(hf_config)
 
     @staticmethod
     def compose_draft_hf_overrides(
         target_hf_overrides: HfOverrides | None,
+        method: SpeculativeMethod,
     ) -> Callable[[PretrainedConfig], PretrainedConfig]:
-        """Build the ``hf_overrides`` for the draft ``ModelConfig``.
+        """Build method-selected ``hf_overrides`` for the draft ``ModelConfig``.
+
+        The explicit method selects any structural loader normalization. A
+        callable target override is then composed after that normalization.
 
         Callable overrides on the target are config-to-config transforms
         (e.g. test harnesses shrinking ``num_hidden_layers``) and must also
@@ -711,44 +770,30 @@ class SpeculativeConfig:
         target via ``functools.partial`` over a module-referenceable static
         method instead.
         """
+        draft_hf_override = {
+            "mtp": SpeculativeConfig.hf_config_override,
+            "dspark": SpeculativeConfig.dspark_hf_config_override,
+            "eagle": SpeculativeConfig.eagle_hf_config_override,
+            "eagle3": SpeculativeConfig.hf_config_override,
+            "dflash": SpeculativeConfig.hf_config_override,
+        }.get(method, SpeculativeConfig.identity_hf_config_override)
         if not callable(target_hf_overrides):
-            return SpeculativeConfig.hf_config_override
+            return draft_hf_override
 
         return functools.partial(
-            SpeculativeConfig._apply_composed_hf_override, target_hf_overrides
+            SpeculativeConfig._apply_composed_hf_override,
+            draft_hf_override,
+            target_hf_overrides,
         )
 
-    @staticmethod
-    def _is_custom_proposer_path(model: str | None) -> bool:
-        """True if ``model`` is a dotted import path (e.g. ``pkg.MyProposer``)."""
-        if model is None:
-            return False
-        if model.startswith(("http://", "https://", "file://")):
-            return False
-        if "/" in model:
-            return False
-        parts = model.split(".")
-        return len(parts) >= 2 and all(part.isidentifier() for part in parts)
-
     def __post_init__(self):
-        # Note: "method" is a new parameter that helps to extend the
-        # configuration of non-model-based proposers, and the "model" parameter
-        # will be used to set the draft model, eagle head, or additional weight
-        # when needed. If users do not specify "method", the speculative method
-        # will be detected automatically if possible. If the speculative method
-        # can not be detected, it will be considered as the "draft_model" by
-        # default.
-
-        # infer method from user args
-        if self.method is None and SpeculativeConfig._is_custom_proposer_path(
-            self.model
-        ):
-            self.method = "custom_class"
-        elif self.method is None:
-            if self.model in ("ngram", "[ngram]"):
-                self.method = "ngram"
-            else:
-                self.method = "draft_model"
+        if self.method is None:
+            raise ValueError(
+                "Speculative decoding requires an explicit `method`. Set it "
+                "in --speculative-config or pass --spec-method. For a generic "
+                "autoregressive draft "
+                "model, use method='draft_model'."
+            )
 
         if self.method in get_args(MTPModelTypes) and self.method != "mtp":
             logger.warning(
@@ -756,7 +801,18 @@ class SpeculativeConfig:
             )
             self.method = "mtp"
 
-        if self.model is None and self.num_speculative_tokens is not None:
+        if self.method in _MODEL_FREE_METHODS:
+            if self.model is not None:
+                raise ValueError(
+                    f"method='{self.method}' does not use `model`; omit it."
+                )
+        elif self.method == "custom_class":
+            if self.model is None:
+                raise ValueError(
+                    "method='custom_class' requires 'model' to contain the "
+                    "custom proposer module path (e.g., 'my_module.MyProposer')."
+                )
+        elif self.model is None:
             if self.method == "mtp":
                 if self.target_model_config is None:
                     raise ValueError("target_model_config must be present for mtp")
@@ -777,29 +833,11 @@ class SpeculativeConfig:
                 self.model = self.target_model_config.model
                 if not self.quantization:
                     self.quantization = self.target_model_config.quantization
-            elif self.method in ("ngram", "[ngram]"):
-                self.model = "ngram"
-            elif self.method == "ngram_gpu":
-                self.model = "ngram_gpu"
-            elif self.method == "suffix":
-                self.model = "suffix"
-            elif self.method == "extract_hidden_states":
-                self.model = "extract_hidden_states"
-            elif self.method == "custom_class":
-                # method was set explicitly, but model should already contain the
-                # custom module path. If not, this is a configuration error.
-                if self.model is None:
-                    raise ValueError(
-                        "method='custom_class' requires 'model' to contain the "
-                        "custom proposer module path (e.g., 'my_module.MyProposer')."
-                    )
             else:
                 raise ValueError(
-                    "num_speculative_tokens was provided but without speculative model."
+                    f"method='{self.method}' requires `model` to identify its "
+                    "external draft source."
                 )
-
-        if self.method in ("ngram", "[ngram]"):
-            self.method = "ngram"
 
         if self.method in ("ngram", "ngram_gpu"):
             # Set default values if not provided
@@ -855,7 +893,6 @@ class SpeculativeConfig:
 
             # ExtractHiddenStatesModel is instantiated manually in load_model()
             # We just need to store the target model config for KV cache shape info
-            self.model = "extract_hidden_states"
             self.prompt_lookup_max = 0
             self.prompt_lookup_min = 0
 
@@ -889,11 +926,12 @@ class SpeculativeConfig:
                 if self.method == "medusa":
                     draft_hf_overrides = {"model_type": "medusa"}
                 else:
-                    # Compose any callable hf_overrides set on the target so the
-                    # draft config receives the same transform (e.g. the test
-                    # shrink). Dict overrides stay target-only.
+                    # Select loader normalization from the explicit method, then
+                    # compose any callable target override. Dict overrides stay
+                    # target-only.
                     draft_hf_overrides = SpeculativeConfig.compose_draft_hf_overrides(
-                        self.target_model_config.hf_overrides
+                        self.target_model_config.hf_overrides,
+                        self.method,
                     )
                 self.draft_model_config = ModelConfig(
                     model=self.model,
@@ -932,51 +970,6 @@ class SpeculativeConfig:
                         draft_hf.vocab_size = target_vocab
                         draft_hf.truncated_vocab_size = target_vocab
 
-                # Automatically detect the method
-                if self.method in ("eagle", "eagle3", "dflash", "dspark"):
-                    pass
-                # examples:
-                # yuhuili/EAGLE-LLaMA3-Instruct-8B
-                # yuhuili/EAGLE3-LLaMA3.1-Instruct-8B
-                # AngelSlim/Qwen3-8B_eagle3
-                # deepseek-ai/dspark_qwen3_8b_block7
-                elif "eagle-" in self.draft_model_config.model.lower():
-                    self.method = "eagle"
-                elif "eagle3" in self.draft_model_config.model.lower():
-                    self.method = "eagle3"
-                elif "dflash" in self.draft_model_config.model.lower():
-                    self.method = "dflash"
-                elif (
-                    "dspark" in self.draft_model_config.model.lower()
-                    or "Qwen3DSparkModel" in self.draft_model_config.architectures
-                    or "Gemma4DSparkModel" in self.draft_model_config.architectures
-                ):
-                    self.method = "dspark"
-                elif self.draft_model_config.hf_config.model_type == "medusa":
-                    self.method = "medusa"
-                elif self.draft_model_config.hf_config.model_type == "mlp_speculator":
-                    self.method = "mlp_speculator"
-                elif self.draft_model_config.hf_config.model_type in get_args(
-                    MTPModelTypes
-                ):
-                    self.method = "mtp"
-                    if (
-                        self.num_speculative_tokens > 1
-                        and self.draft_model_config.hf_config.model_type
-                        not in ("step3p5_mtp", "inkling_mtp")
-                    ):
-                        logger.warning(
-                            "Enabling num_speculative_tokens > 1 will run "
-                            "multiple times of forward on same MTP layer"
-                            ",which may result in lower acceptance rate"
-                        )
-                elif self.method == "draft_model":
-                    pass
-                else:
-                    raise NotImplementedError(
-                        f"Unsupported speculative method: '{self.method}'"
-                    )
-
                 if self.method in ("eagle", "eagle3"):
                     # EAGLE drafts share the target's positional space; a
                     # draft checkpoint with a smaller max_position_embeddings
@@ -1007,17 +1000,29 @@ class SpeculativeConfig:
                         self.draft_model_config.hf_config = eagle_config
                         self.update_arch_()
 
-                if self.method == "dspark" and (
-                    "Qwen3DSparkModel" not in self.draft_model_config.architectures
-                    and "Gemma4DSparkModel" not in self.draft_model_config.architectures
-                    and "K3DSparkModel" not in self.draft_model_config.architectures
+                if self.method == "dspark" and not any(
+                    arch in self.draft_model_config.architectures
+                    for arch in (
+                        "DSparkDraftModel",
+                        "Gemma4DSparkModel",
+                        "K3DSparkModel",
+                        "Qwen3DSparkModel",
+                    )
                 ):
-                    # DeepSeek-V4 DSpark reuses the full DeepSeek-V4 config
-                    # and its weights ship in the target checkpoint.
-                    self.draft_model_config.hf_config.model_type = "deepseek_v4"
-                    self.draft_model_config.hf_config.architectures = [
-                        "DSparkDraftModel"
-                    ]
+                    # An explicit DSpark method selects the embedded
+                    # DeepSeek-V4 loader even when the checkpoint does not
+                    # declare a dedicated draft architecture.
+                    hf_config = self.draft_model_config.hf_config
+                    hf_config.model_type = "deepseek_v4"
+                    hf_config.architectures = ["DSparkDraftModel"]
+                    if (
+                        getattr(hf_config, "n_predict", None) is None
+                        and (
+                            block_size := getattr(hf_config, "dspark_block_size", None)
+                        )
+                        is not None
+                    ):
+                        hf_config.n_predict = block_size
                     self.draft_model_config.quantization = (
                         self.target_model_config.quantization
                     )
@@ -1078,9 +1083,33 @@ class SpeculativeConfig:
                         )
 
                 if self.num_speculative_tokens is None:
+                    block_tokens = self._tokens_from_draft_block_size(
+                        self.method, self.draft_model_config.hf_config
+                    )
+                    if block_tokens is not None:
+                        self.num_speculative_tokens = block_tokens
+                        logger.info(
+                            "Defaulted num_speculative_tokens to %d from the "
+                            "draft checkpoint block_size.",
+                            block_tokens,
+                        )
+
+                if self.num_speculative_tokens is None:
                     raise ValueError(
                         "A speculative model was provided, but "
                         "`num_speculative_tokens` was not provided"
+                    )
+
+                if (
+                    self.method == "mtp"
+                    and self.num_speculative_tokens > 1
+                    and self.draft_model_config.hf_config.model_type
+                    not in ("step3p5_mtp", "inkling_mtp")
+                ):
+                    logger.warning(
+                        "Enabling num_speculative_tokens > 1 will run "
+                        "multiple times of forward on same MTP layer"
+                        ",which may result in lower acceptance rate"
                     )
 
                 if (
@@ -1512,17 +1541,7 @@ class SpeculativeConfig:
         return min(num_mtp_layers, self.num_speculative_tokens) > 1
 
     def __repr__(self) -> str:
-        method = self.method
-        model = (
-            None
-            if method
-            in (
-                "ngram",
-                "suffix",
-                "extract_hidden_states",
-                "custom_class",
-            )
-            else self.draft_model_config.model
+        return (
+            f"SpeculativeConfig(method={self.method!r}, model={self.model!r}, "
+            f"num_spec_tokens={self.num_speculative_tokens!r})"
         )
-        num_spec_tokens = self.num_speculative_tokens
-        return f"SpeculativeConfig({method=}, {model=}, {num_spec_tokens=})"

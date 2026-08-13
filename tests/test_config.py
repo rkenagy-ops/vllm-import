@@ -11,6 +11,7 @@ import pydantic
 import pytest
 from huggingface_hub import ResolvedRevision
 from pydantic import ValidationError
+from transformers import PretrainedConfig
 
 import vllm.config.vllm as vllm_config_module
 import vllm.envs as envs
@@ -505,7 +506,7 @@ def test_draft_model_enables_async_scheduling_by_default():
 )
 def test_max_num_new_slots_for_drafting(method, parallel_drafting, expected_slots):
     speculative_config = SpeculativeConfig(
-        model="ngram",
+        method="ngram",
         num_speculative_tokens=8,
     )
     speculative_config.method = method
@@ -1748,6 +1749,7 @@ def test_eagle_draft_model_config():
         "meta-llama/Meta-Llama-3-8B-Instruct", trust_remote_code=True
     )
     speculative_config = SpeculativeConfig(
+        method="eagle",
         model="yuhuili/EAGLE-LLaMA3-Instruct-8B",
         num_speculative_tokens=1,
         target_model_config=target_model_config,
@@ -1762,12 +1764,313 @@ def test_eagle_draft_model_config():
     assert draft_model_config.architecture == "EagleLlamaForCausalLM"
 
 
+@pytest.mark.parametrize(
+    "model", ["/train/checkpoints/6", "[ngram]", "pkg.CustomProposer"]
+)
+def test_speculative_config_requires_method(model):
+    with pytest.raises(ValueError, match="requires an explicit `method`"):
+        SpeculativeConfig(
+            model=model,
+            num_speculative_tokens=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "method", ["extract_hidden_states", "ngram", "ngram_gpu", "suffix"]
+)
+def test_model_free_methods_reject_model(method):
+    with pytest.raises(ValueError, match="does not use `model`; omit it"):
+        SpeculativeConfig(
+            method=method,
+            model="unused",
+            num_speculative_tokens=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "custom_class",
+        "dflash",
+        "draft_model",
+        "eagle",
+        "eagle3",
+        "medusa",
+        "mlp_speculator",
+    ],
+)
+def test_methods_with_external_sources_require_model(method):
+    with pytest.raises(ValueError, match="requires .*model"):
+        SpeculativeConfig(method=method, num_speculative_tokens=1)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "expected"),
+    [
+        pytest.param(
+            "dflash",
+            {"method": "dflash", "num_speculative_tokens": 15},
+            id="dflash",
+        ),
+        pytest.param(
+            "peagle",
+            {
+                "method": "eagle3",
+                "num_speculative_tokens": 7,
+                "parallel_drafting": True,
+            },
+            id="peagle",
+        ),
+    ],
+)
+def test_speculators_format_declares_method_and_tokens(model_type, expected):
+    from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
+
+    config = {
+        "speculators_model_type": model_type,
+        "speculators_config": {
+            "proposal_methods": [
+                {"speculative_tokens": expected["num_speculative_tokens"]}
+            ]
+        },
+    }
+
+    assert SpeculatorsConfig.build_vllm_speculative_config(config) == expected
+
+
+def test_speculators_format_preserves_explicit_shorthand_method():
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.transformers_utils.config import maybe_override_with_speculators
+
+    engine_args = EngineArgs(spec_method="draft_model")
+    engine_args._merge_speculative_shorthand_args()
+
+    config = {
+        "speculators_model_type": "dflash",
+        "transformer_layer_config": {},
+        "speculators_config": {
+            "proposal_methods": [{"speculative_tokens": 15}],
+            "verifier": {"name_or_path": "target/model"},
+        },
+    }
+
+    with patch(
+        "vllm.transformers_utils.config.PretrainedConfig.get_config_dict",
+        return_value=(config, {}),
+    ):
+        model, tokenizer, speculative_config = maybe_override_with_speculators(
+            model="draft/model",
+            tokenizer=None,
+            trust_remote_code=False,
+            vllm_speculative_config=engine_args.speculative_config,
+        )
+
+    assert (model, tokenizer) == ("target/model", "target/model")
+    assert speculative_config == {
+        "method": "draft_model",
+        "model": "draft/model",
+        "num_speculative_tokens": 15,
+    }
+
+
+def _spec_model_declaration_configs(model_type="dflash", tokens=15):
+    return {
+        "target/model": {"architectures": ["LlamaForCausalLM"]},
+        "draft/model": {
+            "speculators_model_type": model_type,
+            "transformer_layer_config": {},
+            "speculators_config": {
+                "proposal_methods": [{"speculative_tokens": tokens}],
+                "verifier": {"name_or_path": "target/model"},
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("model_type", "tokens", "explicit", "expected"),
+    [
+        pytest.param(
+            "dflash",
+            15,
+            {"model": "draft/model"},
+            {"method": "dflash", "model": "draft/model", "num_speculative_tokens": 15},
+            id="declaration-populates-method-and-tokens",
+        ),
+        pytest.param(
+            "dflash",
+            15,
+            {"model": "draft/model", "num_speculative_tokens": 3},
+            {"method": "dflash", "model": "draft/model", "num_speculative_tokens": 3},
+            id="explicit-tokens-take-precedence",
+        ),
+        pytest.param(
+            "dflash",
+            15,
+            {"model": "draft/model", "method": "dflash"},
+            {
+                "method": "dflash",
+                "model": "draft/model",
+                "num_speculative_tokens": 15,
+            },
+            id="explicit-method-still-adopts-tokens",
+        ),
+        pytest.param(
+            "peagle",
+            7,
+            {"model": "draft/model", "method": "eagle3"},
+            {
+                "method": "eagle3",
+                "model": "draft/model",
+                "num_speculative_tokens": 7,
+                "parallel_drafting": True,
+            },
+            id="explicit-method-still-adopts-peagle-settings",
+        ),
+        pytest.param(
+            "peagle",
+            7,
+            {
+                "model": "draft/model",
+                "method": "eagle3",
+                "num_speculative_tokens": 3,
+                "parallel_drafting": False,
+            },
+            {
+                "method": "eagle3",
+                "model": "draft/model",
+                "num_speculative_tokens": 3,
+                "parallel_drafting": False,
+            },
+            id="explicit-settings-take-precedence-field-by-field",
+        ),
+    ],
+)
+def test_spec_model_declaration_fills_missing_settings(
+    model_type, tokens, explicit, expected
+):
+    from vllm.transformers_utils.config import maybe_override_with_speculators
+
+    configs = _spec_model_declaration_configs(model_type, tokens)
+
+    with patch(
+        "vllm.transformers_utils.config.PretrainedConfig.get_config_dict",
+        side_effect=lambda model, **kwargs: (configs[model], {}),
+    ):
+        model, tokenizer, speculative_config = maybe_override_with_speculators(
+            model="target/model",
+            tokenizer=None,
+            trust_remote_code=False,
+            vllm_speculative_config=explicit,
+        )
+
+    assert (model, tokenizer) == ("target/model", None)
+    assert speculative_config == expected
+
+
+def test_spec_model_without_declaration_stays_unresolved():
+    from vllm.transformers_utils.config import maybe_override_with_speculators
+
+    configs = {
+        "target/model": {"architectures": ["LlamaForCausalLM"]},
+        "draft/model": {"architectures": ["LlamaForCausalLM"]},
+    }
+
+    with patch(
+        "vllm.transformers_utils.config.PretrainedConfig.get_config_dict",
+        side_effect=lambda model, **kwargs: (configs[model], {}),
+    ):
+        _, _, speculative_config = maybe_override_with_speculators(
+            model="target/model",
+            tokenizer=None,
+            trust_remote_code=False,
+            vllm_speculative_config={"model": "draft/model"},
+        )
+
+    assert speculative_config == {"model": "draft/model"}
+
+
+@pytest.fixture
+def deepseek_v4_dspark_config():
+    return PretrainedConfig(
+        architectures=["DeepseekV4ForCausalLM"],
+        model_type="deepseek_v4",
+        num_nextn_predict_layers=1,
+        dspark_block_size=5,
+        dspark_noise_token_id=128799,
+        dspark_target_layer_ids=[58, 59, 60],
+        dspark_markov_rank=512,
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [
+        ("draft_model", ("deepseek_v4", "DeepseekV4ForCausalLM", None)),
+        ("mtp", ("deepseek_mtp", "DeepSeekV4MTPModel", 1)),
+        ("dspark", ("deepseek_v4", "DSparkDraftModel", 5)),
+    ],
+)
+def test_explicit_method_selects_deepseek_v4_loader(
+    deepseek_v4_dspark_config,
+    method,
+    expected,
+):
+    hf_config = SpeculativeConfig.compose_draft_hf_overrides(None, method)(
+        deepseek_v4_dspark_config
+    )
+
+    assert (
+        hf_config.model_type,
+        hf_config.architectures[0],
+        getattr(hf_config, "n_predict", None),
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "config_kwargs", "expected"),
+    [
+        pytest.param("dflash", {"block_size": 16}, 15, id="dflash-anchor-is-bonus"),
+        pytest.param(
+            "dflash",
+            {"dflash_config": {"block_size": 16}},
+            15,
+            id="dflash-nested-block-size",
+        ),
+        pytest.param(
+            "dflash",
+            {"block_size": 16, "dflash_config": {"block_size": 8}},
+            7,
+            id="dflash-nested-block-size-takes-precedence",
+        ),
+        pytest.param("dspark", {"block_size": 7}, 7, id="dspark-full-block"),
+        pytest.param(
+            "dspark",
+            {"block_size": 7, "sample_from_anchor": False},
+            6,
+            id="dspark-bonus-anchor",
+        ),
+        pytest.param("dflash", {}, None, id="no-block-size-stays-required"),
+        pytest.param("draft_model", {"block_size": 16}, None, id="non-block-drafter"),
+        pytest.param("dflash", {"block_size": 1}, None, id="degenerate-block"),
+        pytest.param("dspark", {"block_size": True}, None, id="boolean-block-size"),
+    ],
+)
+def test_block_drafters_default_tokens_from_block_size(method, config_kwargs, expected):
+    hf_config = PretrainedConfig(**config_kwargs)
+
+    assert (
+        SpeculativeConfig._tokens_from_draft_block_size(method, hf_config) == expected
+    )
+
+
 def test_draft_sample_method_probabilistic_is_accepted():
     speculative_config = SpeculativeConfig(
         method="ngram",
         num_speculative_tokens=1,
         draft_sample_method="probabilistic",
     )
+    assert speculative_config.model is None
     assert speculative_config.draft_sample_method == "probabilistic"
 
 

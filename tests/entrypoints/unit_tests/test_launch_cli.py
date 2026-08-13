@@ -410,18 +410,19 @@ def test_snapshot_create_parses_model_and_directory():
     assert args.snapshot_action == "create"
     assert args.model_tag == "Qwen/Qwen3-0.6B"
     assert args.snapshot_dir == "/tmp/qwen-snapshot"
+    assert not args.include_model_state
 
 
-def test_snapshot_create_parses_minimized_state_mode():
+def test_snapshot_create_parses_include_model_state():
     args = parse_snapshot(
         "create",
         "Qwen/Qwen3-0.6B",
         "--snapshot-dir",
         "/tmp/qwen-snapshot",
-        "--minimize-snapshot-state",
+        "--include-model-state",
     )
 
-    assert args.minimize_snapshot_state
+    assert args.include_model_state
 
 
 def test_snapshot_inspect_parses_directory():
@@ -477,10 +478,19 @@ def test_create_requires_pinned_model_revision():
             "TLS",
         ),
         (("--middleware", "example.middleware"), "custom middleware"),
+        (
+            (
+                "--speculative-config",
+                '{"method":"ngram","num_speculative_tokens":3}',
+            ),
+            r"speculative decoding.*--include-model-state",
+        ),
     ],
 )
-def test_create_rejects_frontends_the_restore_oracle_cannot_reach(
-    extra_args: tuple[str, ...], message: str
+def test_create_rejects_unsupported_runtime_features(
+    extra_args: tuple[str, ...],
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     args = parse_snapshot(
         "create",
@@ -493,6 +503,12 @@ def test_create_rejects_frontends_the_restore_oracle_cannot_reach(
     )
 
     with pytest.raises(ValueError, match=message):
+        snapshot_cli.validate_create_args(args)
+
+    if "--speculative-config" in extra_args:
+        monkeypatch.setattr(snapshot_cli.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(snapshot_cli.platform, "machine", lambda: "x86_64")
+        args.include_model_state = True
         snapshot_cli.validate_create_args(args)
 
 

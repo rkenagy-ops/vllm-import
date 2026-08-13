@@ -126,7 +126,7 @@ class SnapshotTools(Protocol):
         workdir: Path,
         engine_argv: tuple[str, ...],
         *,
-        minimize_snapshot_state: bool,
+        include_model_state: bool,
     ) -> int: ...
 
     def wait_ready(self, workdir: Path, root_pid: int) -> Oracle: ...
@@ -171,7 +171,7 @@ def _remove_snapshot_option(argv: tuple[str, ...]) -> tuple[str, ...]:
     for item in iterator:
         if item == "--snapshot-dir":
             next(iterator, None)
-        elif item.startswith("--snapshot-dir=") or item == "--minimize-snapshot-state":
+        elif item.startswith("--snapshot-dir=") or item == "--include-model-state":
             continue
         else:
             remaining.append(item)
@@ -206,14 +206,14 @@ def create_snapshot(
     root_pid: int | None = None
     inventory: ProcessInventory | None = None
     try:
-        child_argv = engine_argv or _current_engine_argv(args)
-        minimize_snapshot_state = bool(getattr(args, "minimize_snapshot_state", False))
-        if minimize_snapshot_state and "--enable-sleep-mode" not in child_argv:
+        child_argv = _remove_snapshot_option(engine_argv or _current_engine_argv(args))
+        include_model_state = bool(getattr(args, "include_model_state", False))
+        if not include_model_state and "--enable-sleep-mode" not in child_argv:
             child_argv = (*child_argv, "--enable-sleep-mode")
         root_pid = toolset.launch_child(
             target,
             child_argv,
-            minimize_snapshot_state=minimize_snapshot_state,
+            include_model_state=include_model_state,
         )
         oracle = toolset.wait_ready(target, root_pid)
         inventory = toolset.inventory(root_pid)
@@ -324,7 +324,7 @@ class LocalSnapshotTools:
         workdir: Path,
         engine_argv: tuple[str, ...],
         *,
-        minimize_snapshot_state: bool,
+        include_model_state: bool,
     ) -> int:
         log_file = (workdir / "child.log").open("wb")
         command = [
@@ -337,7 +337,7 @@ class LocalSnapshotTools:
             "release.json",
             "--release-timeout-s",
             str(self.timeout_s),
-            *(["--minimize-snapshot-state"] if minimize_snapshot_state else []),
+            *(["--include-model-state"] if include_model_state else []),
             "--",
             *engine_argv,
         ]
@@ -800,9 +800,9 @@ class LocalSnapshotTools:
         return SnapshotManifest(
             schema_version=1,
             boundary=(
-                "post-engine-init-reloadable-state-released"
-                if getattr(args, "minimize_snapshot_state", False)
-                else "post-engine-init-pre-http-bind"
+                "post-engine-init-pre-http-bind"
+                if getattr(args, "include_model_state", False)
+                else "post-engine-init-reloadable-state-released"
             ),
             complete=True,
             created_at=datetime.now(timezone.utc).isoformat(),

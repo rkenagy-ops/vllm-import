@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
-from vllm.snapshot.types import Oracle
+from vllm.snapshot.types import Oracle, oracles_match
 
 EngineT = TypeVar("EngineT")
 
@@ -38,7 +38,7 @@ class ControlArgs:
     release_file: Path
     release_timeout_s: float
     prompt: str
-    minimize_snapshot_state: bool
+    include_model_state: bool
 
 
 def validate_oracle(oracle: Oracle) -> None:
@@ -107,7 +107,7 @@ def parse_control_args(argv: list[str]) -> tuple[ControlArgs, list[str]]:
     parser.add_argument("--release-file", type=Path, required=True)
     parser.add_argument("--release-timeout-s", type=float, default=900.0)
     parser.add_argument("--canary-prompt", default="The capital of France is")
-    parser.add_argument("--minimize-snapshot-state", action="store_true")
+    parser.add_argument("--include-model-state", action="store_true")
     control_args, remaining = parser.parse_known_args(argv)
     if remaining and remaining[0] == "--":
         remaining = remaining[1:]
@@ -121,7 +121,7 @@ def parse_control_args(argv: list[str]) -> tuple[ControlArgs, list[str]]:
             release_file=control_args.release_file,
             release_timeout_s=control_args.release_timeout_s,
             prompt=control_args.canary_prompt,
-            minimize_snapshot_state=control_args.minimize_snapshot_state,
+            include_model_state=control_args.include_model_state,
         ),
         remaining,
     )
@@ -248,7 +248,7 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
         setup_server,
     )
 
-    if control.minimize_snapshot_state:
+    if not control.include_model_state:
         args.enable_sleep_mode = True
 
     async def run_canary(engine: Any) -> Oracle:
@@ -283,10 +283,10 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
         wait_for_release=wait_for_release,
         bind_and_serve=bind_and_serve,
         release_reloadable_state=(
-            _release_reloadable_state if control.minimize_snapshot_state else None
+            None if control.include_model_state else _release_reloadable_state
         ),
         restore_reloadable_state=(
-            _restore_reloadable_state if control.minimize_snapshot_state else None
+            None if control.include_model_state else _restore_reloadable_state
         ),
     )
 
@@ -315,6 +315,23 @@ async def run_snapshot_child(
         oracle = await run_canary(engine)
         validate_oracle(oracle)
         if release_reloadable_state is not None:
+            await release_reloadable_state(engine)
+            try:
+                if restore_reloadable_state is None:
+                    raise RuntimeError("compact snapshot restore callback is missing")
+                await restore_reloadable_state(engine)
+                rehearsal_oracle = await run_canary(engine)
+                validate_oracle(rehearsal_oracle)
+            except Exception as error:
+                raise SnapshotCanaryError(
+                    "compact snapshot rehearsal failed; retry create with "
+                    "--include-model-state"
+                ) from error
+            if not oracles_match(oracle, rehearsal_oracle):
+                raise SnapshotCanaryError(
+                    "compact snapshot rehearsal changed canary output; retry create "
+                    "with --include-model-state"
+                )
             await release_reloadable_state(engine)
         prepare_snapshot()
         write_ready(oracle)

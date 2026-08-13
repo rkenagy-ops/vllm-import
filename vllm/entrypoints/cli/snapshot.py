@@ -48,6 +48,14 @@ def validate_create_args(args: argparse.Namespace) -> None:
         raise ValueError("snapshot create does not support TLS")
     if args.middleware:
         raise ValueError("snapshot create does not support custom middleware")
+    if (
+        not getattr(args, "include_model_state", False)
+        and getattr(args, "speculative_config", None) is not None
+    ):
+        raise ValueError(
+            "snapshot create with speculative decoding currently requires "
+            "--include-model-state"
+        )
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise ValueError("snapshot create requires Linux x86_64")
 
@@ -114,12 +122,11 @@ class SnapshotSubcommand(CLISubcommand):
             create_parser.add_argument("model_tag", nargs="?")
         create_parser.add_argument("--snapshot-dir", required=True)
         create_parser.add_argument(
-            "--minimize-snapshot-state",
+            "--include-model-state",
             action="store_true",
             help=(
-                "Discard reloadable model and KV state before capture, then "
-                "rebuild it before HTTP bind after restore. This reduces artifact "
-                "size when model files remain available on the same host."
+                "Include initialized model and KV state in the snapshot instead "
+                "of releasing reloadable allocations before capture."
             ),
         )
         create_parser.set_defaults(snapshot_dispatch=run_create)

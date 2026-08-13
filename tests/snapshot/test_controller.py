@@ -109,21 +109,35 @@ async def test_snapshot_child_waits_before_http_bind():
 
 
 @pytest.mark.asyncio
-async def test_minimized_snapshot_rebuilds_state_before_http_bind():
+async def test_compact_snapshot_rehearses_and_rebuilds_state_before_http_bind():
     events: list[str] = []
     engine = object()
+    canary_count = 0
 
     @asynccontextmanager
     async def engine_context():
+        events.append("engine-ready")
         yield engine
+
+    async def run_canary(actual_engine: object) -> Oracle:
+        nonlocal canary_count
+        assert actual_engine is engine
+        canary_count += 1
+        events.append(f"canary-{canary_count}")
+        return _oracle(
+            sampled_token_logprob=-0.1250001 if canary_count == 2 else -0.125
+        )
 
     async def release_state(actual_engine: object) -> None:
         assert actual_engine is engine
-        events.append("release-state")
+        events.append("sleep-level-2")
 
     async def restore_state(actual_engine: object) -> None:
         assert actual_engine is engine
-        events.append("restore-state")
+        events.extend(["wake-weights", "reload-weights", "wake-kv"])
+
+    async def wait_for_release() -> None:
+        events.extend(["barrier-wait", "barrier-release"])
 
     async def bind_and_serve(actual_engine: object) -> None:
         assert actual_engine is engine
@@ -131,50 +145,70 @@ async def test_minimized_snapshot_rebuilds_state_before_http_bind():
 
     await run_snapshot_child(
         engine_context=engine_context(),
-        run_canary=lambda _engine: _return_oracle(),
+        run_canary=run_canary,
         prepare_snapshot=lambda: events.append("streams-detached"),
         write_ready=lambda _oracle: events.append("ready-written"),
-        wait_for_release=_return_none,
+        wait_for_release=wait_for_release,
         bind_and_serve=bind_and_serve,
         release_reloadable_state=release_state,
         restore_reloadable_state=restore_state,
     )
 
     assert events == [
-        "release-state",
+        "engine-ready",
+        "canary-1",
+        "sleep-level-2",
+        "wake-weights",
+        "reload-weights",
+        "wake-kv",
+        "canary-2",
+        "sleep-level-2",
         "streams-detached",
         "ready-written",
-        "restore-state",
+        "barrier-wait",
+        "barrier-release",
+        "wake-weights",
+        "reload-weights",
+        "wake-kv",
         "http-bound",
     ]
 
 
+@pytest.mark.parametrize("failure", ["mismatch", "reload"])
 @pytest.mark.asyncio
-async def test_empty_canary_prevents_http_bind():
-    bound = False
+async def test_compact_rehearsal_failure_prevents_ready(failure: str):
+    events: list[str] = []
+    canary_count = 0
 
     @asynccontextmanager
     async def engine_context():
         yield object()
 
     async def run_canary(_engine: object) -> Oracle:
-        raise SnapshotCanaryError("canary generation returned no token")
+        nonlocal canary_count
+        canary_count += 1
+        if canary_count == 2:
+            return _oracle(token_ids=(42,), text=" Lyon")
+        return _oracle()
 
-    async def bind_and_serve(_engine: object) -> None:
-        nonlocal bound
-        bound = True
+    async def restore_state(_engine: object) -> None:
+        if failure == "reload":
+            raise RuntimeError("reload failed")
 
-    with pytest.raises(SnapshotCanaryError, match="no token"):
+    with pytest.raises(SnapshotCanaryError, match="--include-model-state"):
         await run_snapshot_child(
             engine_context=engine_context(),
             run_canary=run_canary,
-            prepare_snapshot=lambda: None,
-            write_ready=lambda _oracle: None,
+            prepare_snapshot=lambda: events.append("streams-detached"),
+            write_ready=lambda _oracle: events.append("ready-written"),
             wait_for_release=_return_none,
-            bind_and_serve=bind_and_serve,
+            bind_and_serve=lambda _engine: _return_none(),
+            release_reloadable_state=lambda _engine: _return_none(),
+            restore_reloadable_state=restore_state,
         )
 
-    assert not bound
+    assert "streams-detached" not in events
+    assert "ready-written" not in events
 
 
 @pytest.mark.asyncio
@@ -354,7 +388,7 @@ def test_child_control_flags_are_removed_from_vllm_args():
             "release.json",
             "--release-timeout-s",
             "123",
-            "--minimize-snapshot-state",
+            "--include-model-state",
             "--",
             "Qwen/Qwen3-0.6B",
             "--dtype",
@@ -365,13 +399,28 @@ def test_child_control_flags_are_removed_from_vllm_args():
     assert control.ready_file == Path("ready.json")
     assert control.release_file == Path("release.json")
     assert control.release_timeout_s == 123
-    assert control.minimize_snapshot_state
+    assert control.include_model_state
     assert remaining == ["Qwen/Qwen3-0.6B", "--dtype", "float16"]
 
 
-def test_snapshot_create_options_are_removed_from_engine_argv(
+@pytest.mark.parametrize(
+    ("include_model_state", "engine_options", "expected_options"),
+    [
+        (False, (), ("--enable-sleep-mode",)),
+        (
+            False,
+            ("--enable-sleep-mode",),
+            ("--enable-sleep-mode",),
+        ),
+        (True, ("--include-model-state",), ()),
+    ],
+)
+def test_snapshot_create_strips_control_and_injects_sleep_only_for_compact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    include_model_state: bool,
+    engine_options: tuple[str, ...],
+    expected_options: tuple[str, ...],
 ):
     target = tmp_path / "snapshot"
     tools = FakeSnapshotTools()
@@ -384,9 +433,9 @@ def test_snapshot_create_options_are_removed_from_engine_argv(
             "Qwen/Qwen3-0.6B",
             "--snapshot-dir",
             str(target),
-            "--minimize-snapshot-state",
             "--dtype",
             "float16",
+            *engine_options,
         ],
     )
 
@@ -394,19 +443,23 @@ def test_snapshot_create_options_are_removed_from_engine_argv(
         argparse.Namespace(
             snapshot_dir=str(target),
             model_tag="Qwen/Qwen3-0.6B",
-            minimize_snapshot_state=True,
+            include_model_state=include_model_state,
         ),
         tools=tools,
     )
 
     manifest = read_manifest(target)
-    assert tools.minimize_snapshot_state
-    assert manifest.boundary == "post-engine-init-reloadable-state-released"
+    assert tools.include_model_state is include_model_state
+    assert manifest.boundary == (
+        "post-engine-init-pre-http-bind"
+        if include_model_state
+        else "post-engine-init-reloadable-state-released"
+    )
     assert tools.engine_argv == (
         "Qwen/Qwen3-0.6B",
         "--dtype",
         "float16",
-        "--enable-sleep-mode",
+        *expected_options,
     )
 
 
@@ -416,7 +469,7 @@ class FakeSnapshotTools:
         self.fail_at: str | None = None
         self.identity_change: dict[str, object] = {}
         self.launch_workdir: Path | None = None
-        self.minimize_snapshot_state = False
+        self.include_model_state = False
         self.engine_argv: tuple[str, ...] = ()
         self.restore_oracle = _oracle()
 
@@ -428,11 +481,11 @@ class FakeSnapshotTools:
         workdir: Path,
         engine_argv: tuple[str, ...],
         *,
-        minimize_snapshot_state: bool,
+        include_model_state: bool,
     ):
         self.events.append("launch-child")
         self.launch_workdir = workdir
-        self.minimize_snapshot_state = minimize_snapshot_state
+        self.include_model_state = include_model_state
         self.engine_argv = engine_argv
         assert not (workdir / "manifest.json").exists()
         (workdir / "child.log").touch()
@@ -470,9 +523,9 @@ class FakeSnapshotTools:
     ) -> SnapshotManifest:
         return _controller_manifest(
             boundary=(
-                "post-engine-init-reloadable-state-released"
-                if getattr(args, "minimize_snapshot_state", False)
-                else "post-engine-init-pre-http-bind"
+                "post-engine-init-pre-http-bind"
+                if getattr(args, "include_model_state", False)
+                else "post-engine-init-reloadable-state-released"
             ),
             process_tree=inventory.process_tree,
             cuda_holders=inventory.cuda_holders,
@@ -762,7 +815,7 @@ def test_launch_child_preserves_the_complete_parent_environment(
     root_pid = tools.launch_child(
         tmp_path,
         ("Qwen/Qwen3-0.6B",),
-        minimize_snapshot_state=False,
+        include_model_state=False,
     )
 
     after = {

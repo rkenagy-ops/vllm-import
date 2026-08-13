@@ -1117,6 +1117,13 @@ class OffloadingConnectorScheduler:
             if preempted:
                 for group_state in req_status.group_states:
                     group_state.block_ids.clear()
+                    # The block list is rebuilt from scratch as the resumed
+                    # request re-prefills, so the store cursor must rewind with
+                    # it. Otherwise num_chunks (derived from token counts) keeps
+                    # describing the whole sequence while block_ids holds only
+                    # the re-allocated tail, and the strided slice in
+                    # _build_store_jobs comes up short of offload_keys.
+                    group_state.next_stored_chunk_idx = 0
 
             if new_block_id_groups:
                 if self._sliding_window_groups:

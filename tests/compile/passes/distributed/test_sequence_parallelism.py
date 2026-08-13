@@ -40,7 +40,7 @@ from vllm.utils.torch_utils import set_random_seed
 
 DEVICE_TYPE = current_platform.device_type
 
-pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="Only test CUDA")
+pytestmark = pytest.mark.skipif(not current_platform.is_cuda() and not current_platform.is_xpu(), reason="Only test CUDA and XPU")
 
 FP8_DTYPE = current_platform.fp8_dtype()
 prompts = [
@@ -326,7 +326,7 @@ def test_sequence_parallelism_pass(
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("fuse_norm_quant", [True, False])
 @pytest.mark.parametrize("dynamic", [False, True])
-@pytest.mark.skipif(envs.VLLM_TARGET_DEVICE not in ["xpu"], reason="Only test on XPU")
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Only test on XPU")
 def test_sequence_parallelism_pass_block_fp8(
     test_model_cls: type[torch.nn.Module],
     custom_ops: str,
@@ -409,7 +409,7 @@ def sequence_parallelism_pass_on_test_model(
     )
 
     # initialize distributed
-    init_distributed_environment()
+    init_distributed_environment(backend=current_platform.dist_backend)
 
     # configure vllm config for SequenceParallelismPass
     custom_ops_list = custom_ops.split(",") if custom_ops else []

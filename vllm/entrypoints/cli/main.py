@@ -8,6 +8,7 @@ import importlib.metadata
 import sys
 from importlib.util import find_spec
 
+from vllm.entrypoints.cli._utils import PARSER_EPILOG, is_plain_help
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -49,15 +50,6 @@ _COMMANDS = {
     ),
 }
 
-_PARSER_EPILOG = (
-    "For full list:            vllm {subcmd} --help=all\n"
-    "For a section:            vllm {subcmd} --help=ModelConfig    "
-    "(case-insensitive)\n"
-    "For a flag:               vllm {subcmd} --help=max-model-len  "
-    "(_ or - accepted)\n"
-    "Documentation:            https://docs.vllm.ai\n"
-)
-
 
 def _selected_command(argv: list[str]) -> str | None:
     return next((arg for arg in argv if not arg.startswith("-")), None)
@@ -74,14 +66,14 @@ def _load_command(name: str):
 
 def _build_parser(selected_name: str | None, use_flexible_parser: bool = False):
     parser_class = argparse.ArgumentParser
-    if selected_name is not None or use_flexible_parser:
+    if use_flexible_parser:
         from vllm.utils.argparse_utils import FlexibleArgumentParser
 
         parser_class = FlexibleArgumentParser
 
     parser = parser_class(
         description="vLLM CLI",
-        epilog=_PARSER_EPILOG.format(subcmd="[subcommand]"),
+        epilog=PARSER_EPILOG.format(subcmd="[subcommand]"),
     )
     parser.add_argument(
         "-v",
@@ -148,15 +140,18 @@ def _run_cli(argv: list[str]) -> None:
 
     parser, selected_command = _build_parser(
         selected_name,
-        use_flexible_parser=any(arg.startswith("--help=") for arg in argv),
+        use_flexible_parser=(
+            selected_name is not None
+            and not (selected_name == "serve" and is_plain_help(argv))
+        )
+        or any(arg.startswith("--help=") for arg in argv),
     )
     args = parser.parse_args(argv)
     if selected_command is not None and args.subparser == selected_command.name:
         selected_command.validate(args)
 
     if hasattr(args, "dispatch_function"):
-        if args.subparser != "snapshot":
-            _setup_cli_environment()
+        _setup_cli_environment()
         args.dispatch_function(args)
     else:
         parser.print_help()

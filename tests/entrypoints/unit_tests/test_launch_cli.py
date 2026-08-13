@@ -40,8 +40,12 @@ def _run_cli_module_probe(
 ) -> tuple[str, set[str]]:
     script = f"""
 import json
+import os
 import sys
 
+vllm_environment = {{
+    name: value for name, value in os.environ.items() if name.startswith("VLLM_")
+}}
 from vllm.entrypoints.cli.main import main
 
 sys.argv = ["vllm", *{argv!r}]
@@ -51,6 +55,9 @@ except SystemExit as exc:
     if exc.code:
         raise
 finally:
+    assert {{
+        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
+    }} == vllm_environment
     loaded = sorted(name for name in {tracked_modules!r} if name in sys.modules)
     print({_MODULE_REPORT_PREFIX!r} + json.dumps(loaded))
 """
@@ -173,16 +180,45 @@ def test_top_level_help_does_not_import_torch_or_command_modules():
 
 def test_serve_help_imports_only_parser_dependencies():
     runtime_modules = {
+        "torch",
         "uvloop",
+        "vllm.entrypoints.openai.cli_args",
         "vllm.entrypoints.openai.api_server",
         "vllm.v1.executor.multiproc_executor",
+        "vllm.v1.executor.uniproc_executor",
+        "vllm.v1.metrics",
         "vllm.v1.metrics.prometheus",
     }
-    _, loaded = _run_cli_module_probe(
+    stdout, loaded = _run_cli_module_probe(
         ["serve", "--help"], _CLI_COMMAND_MODULES | runtime_modules
     )
 
+    assert "Config Groups:" in stdout
+    assert "vllm serve --help=all" in stdout
+    assert "vllm serve --help=ModelConfig" in stdout
+    assert "vllm serve --help=max-model-len" in stdout
     assert loaded == {"vllm.entrypoints.cli.serve"}
+
+
+def test_lightweight_serve_help_groups_match_full_parser():
+    script = """
+from vllm.entrypoints.cli.serve import _CONFIG_GROUPS
+from vllm.entrypoints.openai.cli_args import make_arg_parser
+from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+parser = make_arg_parser(FlexibleArgumentParser())
+full_parser_groups = {
+    group.title
+    for group in parser._action_groups
+    if group.title not in {"positional arguments", "options"}
+}
+assert full_parser_groups == {title for title, _ in _CONFIG_GROUPS}
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_cli_main_accepts_explicit_argv_without_mutating_sys_argv():
@@ -196,6 +232,22 @@ def test_cli_main_accepts_explicit_argv_without_mutating_sys_argv():
     assert sys.argv == original_argv
 
 
+def test_snapshot_dispatch_uses_cli_environment_setup(monkeypatch):
+    from vllm.entrypoints.cli import main as cli_main
+
+    calls = []
+    monkeypatch.setattr(
+        cli_main, "_setup_cli_environment", lambda: calls.append("setup")
+    )
+    monkeypatch.setattr(
+        snapshot_cli, "run_inspect", lambda _args: calls.append("inspect")
+    )
+
+    cli_main.main(["snapshot", "inspect", "/tmp/vllm-snapshot"])
+
+    assert calls == ["setup", "inspect"]
+
+
 def test_runtime_imports_cross_environment_override_barrier():
     runtime_imports = [
         "import vllm\nvllm.RequestOutput",
@@ -206,9 +258,13 @@ def test_runtime_imports_cross_environment_override_barrier():
     ]
     for runtime_import in runtime_imports:
         script = f"""
+import os
 {runtime_import}
-import sys
-assert "vllm.env_override" in sys.modules
+from torch._inductor.lowering import FALLBACK_ALLOW_LIST
+
+assert "vllm::runtime_override_probe" in FALLBACK_ALLOW_LIST
+assert os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] == "1"
+assert os.environ["TORCHINDUCTOR_COMPILE_THREADS"] == "1"
 """
         result = subprocess.run(
             [sys.executable, "-c", script], capture_output=True, text=True

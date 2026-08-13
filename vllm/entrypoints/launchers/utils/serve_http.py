@@ -14,13 +14,14 @@ from fastapi import FastAPI
 
 from vllm import envs
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.serve.utils.constants import (
+from vllm.logger import init_logger
+from vllm.utils.network_utils import find_process_using_port
+
+from .constants import (
     H11_MAX_HEADER_COUNT_DEFAULT,
     H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT,
 )
-from vllm.entrypoints.serve.utils.ssl import SSLCertRefresher
-from vllm.logger import init_logger
-from vllm.utils.network_utils import find_process_using_port
+from .ssl import SSLCertRefresher
 
 logger = init_logger(__name__)
 

@@ -929,4 +929,5 @@ def test_http_canary_uses_ipv6_loopback_and_served_alias(
 
     assert captured_request is not None
     assert captured_request.full_url == "http://[::1]:8000/v1/completions"
-    assert json.loads(captured_request.data or b"")["model"] == "snapshot-alias"
+    assert isinstance(captured_request.data, bytes)
+    assert json.loads(captured_request.data)["model"] == "snapshot-alias"

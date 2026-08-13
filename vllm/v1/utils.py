@@ -23,7 +23,6 @@ from typing import (
 )
 
 import torch
-import uvloop
 from torch.autograd.profiler import record_function
 
 import vllm.envs as envs
@@ -502,6 +501,8 @@ def run_api_server_worker_proc(
     listen_address, sock, args, client_config=None, **uvicorn_kwargs
 ) -> None:
     """Entrypoint for individual API server worker processes."""
+
+    import uvloop
 
     from vllm.entrypoints.openai.api_server import run_server_worker
 

@@ -5,6 +5,7 @@
 import argparse
 import builtins
 import importlib
+import json
 import os
 import subprocess
 import sys
@@ -21,6 +22,46 @@ from vllm.entrypoints.cli.launch import (
     cmd_init,
 )
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+_MODULE_REPORT_PREFIX = "__VLLM_MODULES__="
+_CLI_COMMAND_MODULES = {
+    "vllm.entrypoints.cli.benchmark.main",
+    "vllm.entrypoints.cli.collect_env",
+    "vllm.entrypoints.cli.launch",
+    "vllm.entrypoints.cli.openai",
+    "vllm.entrypoints.cli.run_batch",
+    "vllm.entrypoints.cli.serve",
+    "vllm.entrypoints.cli.snapshot",
+}
+
+
+def _run_cli_module_probe(
+    argv: list[str], tracked_modules: set[str]
+) -> tuple[str, set[str]]:
+    script = f"""
+import json
+import sys
+
+from vllm.entrypoints.cli.main import main
+
+sys.argv = ["vllm", *{argv!r}]
+try:
+    main()
+except SystemExit as exc:
+    if exc.code:
+        raise
+finally:
+    loaded = sorted(name for name in {tracked_modules!r} if name in sys.modules)
+    print({_MODULE_REPORT_PREFIX!r} + json.dumps(loaded))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    report = result.stdout.rsplit(_MODULE_REPORT_PREFIX, 1)[1].splitlines()[0]
+    return result.stdout, set(json.loads(report))
 
 
 @pytest.fixture
@@ -117,6 +158,63 @@ def test_launch_registered_in_main():
     assert hasattr(launch_module, "cmd_init")
     subcmds = launch_module.cmd_init()
     assert any(s.name == "launch" for s in subcmds)
+
+
+def test_top_level_help_does_not_import_torch_or_command_modules():
+    stdout, loaded = _run_cli_module_probe(["--help"], _CLI_COMMAND_MODULES | {"torch"})
+
+    compact_help = "".join(stdout.split())
+    assert (
+        "{chat,complete,serve,launch,bench,collect-env,run-batch,snapshot}"
+        in compact_help
+    )
+    assert loaded == set()
+
+
+def test_serve_help_imports_only_parser_dependencies():
+    runtime_modules = {
+        "uvloop",
+        "vllm.entrypoints.openai.api_server",
+        "vllm.v1.executor.multiproc_executor",
+        "vllm.v1.metrics.prometheus",
+    }
+    _, loaded = _run_cli_module_probe(
+        ["serve", "--help"], _CLI_COMMAND_MODULES | runtime_modules
+    )
+
+    assert loaded == {"vllm.entrypoints.cli.serve"}
+
+
+def test_cli_main_accepts_explicit_argv_without_mutating_sys_argv():
+    from vllm.entrypoints.cli.main import main
+
+    original_argv = sys.argv.copy()
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+
+    assert exc_info.value.code == 0
+    assert sys.argv == original_argv
+
+
+def test_runtime_imports_cross_environment_override_barrier():
+    runtime_imports = [
+        "import vllm\nvllm.RequestOutput",
+        "import vllm.compilation.compiler_interface",
+        "import vllm.config",
+        "import vllm.v1.worker.gpu_model_runner",
+        "import vllm.v1.worker.gpu.model_runner",
+    ]
+    for runtime_import in runtime_imports:
+        script = f"""
+{runtime_import}
+import sys
+assert "vllm.env_override" in sys.modules
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True
+        )
+
+        assert result.returncode == 0, f"{runtime_import}\n{result.stderr}"
 
 
 def test_vllm_entry_point_uses_bundled_bootstrap_package():

@@ -41,8 +41,12 @@ def reference_post_conv(
 
     # L2 norm
     if apply_l2norm:
-        q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(conv_output.dtype)
-        k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(conv_output.dtype)
+        if conv_output.dtype == torch.bfloat16:
+            q = _bf16_l2norm(q)
+            k = _bf16_l2norm(k)
+        else:
+            q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(conv_output.dtype)
+            k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(conv_output.dtype)
 
     # Gating
     x = a.float() + dt_bias.float()
@@ -52,7 +56,9 @@ def reference_post_conv(
     if output_g_exp:
         g = torch.exp(g)
 
-    beta_out = torch.sigmoid(b.float())
+    beta_out = (
+        b.sigmoid().float() if b.dtype == torch.bfloat16 else torch.sigmoid(b.float())
+    )
 
     return q, k, v, g, beta_out
 
@@ -146,8 +152,8 @@ def test_fused_post_conv_correctness(H, HV, K, V, L, apply_l2norm, output_g_exp,
     torch.testing.assert_close(fused_beta, ref_beta, atol=1e-4, rtol=1e-4)
 
 
-def test_fused_post_conv_matches_qwen35_bf16_semantics():
-    """Qwen3.5 normalization and sigmoid retain BF16 tensor semantics."""
+def test_fused_post_conv_uses_bf16_semantics_by_default():
+    """BF16 normalization and sigmoid retain input-dtype semantics."""
     torch.manual_seed(51779)
     device = "cuda"
     L, H, HV, K, V = 64, 16, 32, 128, 128
@@ -168,7 +174,6 @@ def test_fused_post_conv_matches_qwen35_bf16_semantics():
         num_k_heads=H,
         head_k_dim=K,
         head_v_dim=V,
-        use_bf16_semantics=True,
     )
     raw_q, raw_k, _ = torch.split(conv_output, [H * K, H * K, HV * V], dim=-1)
     raw_q = raw_q.view(L, H, K)

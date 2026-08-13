@@ -224,7 +224,6 @@ def fused_sigmoid_gating_delta_rule_update(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
-    use_bf16_semantics: bool = False,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -301,7 +300,7 @@ def fused_sigmoid_gating_delta_rule_update(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
-        USE_BF16_SEMANTICS=use_bf16_semantics and q.dtype == torch.bfloat16,
+        USE_BF16_SEMANTICS=q.dtype == torch.bfloat16,
         num_warps=num_warps,
         num_stages=num_stages,
     )

@@ -190,7 +190,6 @@ def fused_post_conv_prep(
     head_v_dim: int,
     apply_l2norm: bool = True,
     output_g_exp: bool = False,
-    use_bf16_semantics: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused post-conv1d prep: split + l2norm + gating in one kernel.
 
@@ -205,8 +204,6 @@ def fused_post_conv_prep(
         head_v_dim: dimension per V head (V)
         apply_l2norm: whether to L2-normalize q and k
         output_g_exp: if True, output exp(g) instead of g (for FlashInfer)
-        use_bf16_semantics: whether BF16 normalization and sigmoid should match
-            input-dtype Transformers semantics
 
     Returns:
         q: [L, H, K] contiguous, optionally l2-normalized
@@ -270,7 +267,7 @@ def fused_post_conv_prep(
         APPLY_L2NORM=apply_l2norm,
         L2NORM_EPS=1e-6,
         OUTPUT_G_EXP=output_g_exp,
-        USE_BF16_SEMANTICS=use_bf16_semantics and dtype == torch.bfloat16,
+        USE_BF16_SEMANTICS=dtype == torch.bfloat16,
         SOFTPLUS_THRESHOLD=20.0,
         BLOCK_T=BLOCK_T,
         BK=BK,

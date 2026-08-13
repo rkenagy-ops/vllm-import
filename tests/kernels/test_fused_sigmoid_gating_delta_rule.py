@@ -20,6 +20,12 @@ def _bf16_l2norm(value: torch.Tensor) -> torch.Tensor:
     return value * inverse_norm
 
 
+def _promoted_l2norm(value: torch.Tensor) -> torch.Tensor:
+    value_f32 = value.float()
+    inverse_norm = torch.rsqrt((value_f32 * value_f32).sum(dim=-1, keepdim=True) + 1e-6)
+    return value_f32 * inverse_norm
+
+
 def _relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     actual_f32 = actual.float()
     expected_f32 = expected.float()
@@ -29,7 +35,7 @@ def _relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     ).item()
 
 
-def test_fused_sigmoid_gating_matches_qwen35_bf16_semantics() -> None:
+def test_fused_sigmoid_gating_uses_bf16_semantics_by_default() -> None:
     """The fused decode update is closer to the input-dtype reference."""
     torch.set_default_device(DEVICE)
     set_random_seed(51779)
@@ -58,29 +64,38 @@ def test_fused_sigmoid_gating_matches_qwen35_bf16_semantics() -> None:
         use_qk_l2norm_in_kernel=False,
     )
 
-    results = []
-    for use_bf16_semantics in (True, False):
-        out, state = fused_sigmoid_gating_delta_rule_update(
-            A_log=A_log,
-            a=a,
-            b=b,
-            dt_bias=dt_bias,
-            q=q,
-            k=k,
-            v=v,
-            initial_state=initial_state.clone(),
-            ssm_state_indices=state_indices,
-            use_qk_l2norm_in_kernel=True,
-            use_bf16_semantics=use_bf16_semantics,
-        )
-        results.append(
-            (
-                _relative_l2(out, reference_out),
-                _relative_l2(state[state_indices], reference_state[state_indices]),
-            )
-        )
+    promoted_out, promoted_state = fused_recurrent_gated_delta_rule(
+        q=_promoted_l2norm(q),
+        k=_promoted_l2norm(k),
+        v=v,
+        g=g,
+        beta=b.float().sigmoid().unsqueeze(1),
+        initial_state=initial_state.clone(),
+        ssm_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=False,
+    )
+    promoted_errors = (
+        _relative_l2(promoted_out.to(reference_out.dtype), reference_out),
+        _relative_l2(promoted_state[state_indices], reference_state[state_indices]),
+    )
 
-    bf16_errors, promoted_errors = results
+    out, state = fused_sigmoid_gating_delta_rule_update(
+        A_log=A_log,
+        a=a,
+        b=b,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        initial_state=initial_state.clone(),
+        ssm_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+    )
+    bf16_errors = (
+        _relative_l2(out, reference_out),
+        _relative_l2(state[state_indices], reference_state[state_indices]),
+    )
+
     assert bf16_errors[0] < promoted_errors[0]
     assert bf16_errors[1] < promoted_errors[1]
 
@@ -138,9 +153,15 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
 
     beta = b.sigmoid()
     g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
+    normalize_in_kernel = dtype != torch.bfloat16
+    reference_query = query
+    reference_key = key
+    if not normalize_in_kernel:
+        reference_query = _bf16_l2norm(query)
+        reference_key = _bf16_l2norm(key)
     core_attn_out_ref, last_recurrent_state_ref = fused_recurrent_gated_delta_rule(
-        q=query,
-        k=key,
+        q=reference_query,
+        k=reference_key,
         v=value,
         g=g.unsqueeze(0),
         beta=beta.unsqueeze(0),
@@ -148,7 +169,7 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
         inplace_final_state=True,
         ssm_state_indices=state_indices,
         cu_seqlens=cu_seqlens,
-        use_qk_l2norm_in_kernel=True,
+        use_qk_l2norm_in_kernel=normalize_in_kernel,
     )
 
     core_attn_out, last_recurrent_state = fused_sigmoid_gating_delta_rule_update(
@@ -233,9 +254,15 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
 
     beta = b.sigmoid()
     g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
+    normalize_in_kernel = dtype != torch.bfloat16
+    reference_query = query
+    reference_key = key
+    if not normalize_in_kernel:
+        reference_query = _bf16_l2norm(query)
+        reference_key = _bf16_l2norm(key)
     core_attn_out_ref, last_recurrent_state_ref = fused_recurrent_gated_delta_rule(
-        q=query,
-        k=key,
+        q=reference_query,
+        k=reference_key,
         v=value,
         g=g.unsqueeze(0),
         beta=beta.unsqueeze(0),
@@ -244,7 +271,7 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
         ssm_state_indices=state_indices,
         cu_seqlens=cu_seqlens,
         num_accepted_tokens=num_accepted_tokens,
-        use_qk_l2norm_in_kernel=True,
+        use_qk_l2norm_in_kernel=normalize_in_kernel,
     )
 
     core_attn_out, last_recurrent_state = fused_sigmoid_gating_delta_rule_update(

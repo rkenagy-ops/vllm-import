@@ -16,6 +16,12 @@ def _bf16_l2norm(value: torch.Tensor) -> torch.Tensor:
     return value * inverse_norm
 
 
+def _promoted_l2norm(value: torch.Tensor) -> torch.Tensor:
+    value_f32 = value.float()
+    inverse_norm = torch.rsqrt((value_f32 * value_f32).sum(dim=-1, keepdim=True) + 1e-6)
+    return value_f32 * inverse_norm
+
+
 def _relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     actual_f32 = actual.float()
     expected_f32 = expected.float()
@@ -25,8 +31,8 @@ def _relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     ).item()
 
 
-def test_fused_recurrent_packed_decode_matches_qwen35_bf16_semantics():
-    """Packed decode normalizes Q/K with Qwen3.5 BF16 semantics."""
+def test_fused_recurrent_packed_decode_uses_bf16_semantics_by_default():
+    """Packed decode uses input-dtype normalization for BF16 by default."""
     torch.manual_seed(51779)
     device = torch.device("cuda")
     B, H, HV, K, V = 8, 2, 4, 128, 32
@@ -58,30 +64,40 @@ def test_fused_recurrent_packed_decode_matches_qwen35_bf16_semantics():
         use_qk_l2norm_in_kernel=False,
     )
 
-    results = []
-    for use_bf16_semantics in (True, False):
-        out = torch.empty(B, 1, HV, V, dtype=torch.bfloat16, device=device)
-        _, state = fused_recurrent_gated_delta_rule_packed_decode(
-            mixed_qkv=mixed_qkv,
-            a=a,
-            b=b,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            scale=K**-0.5,
-            initial_state=initial_state.clone(),
-            out=out,
-            ssm_state_indices=state_indices,
-            use_qk_l2norm_in_kernel=True,
-            use_bf16_semantics=use_bf16_semantics,
-        )
-        results.append(
-            (
-                _relative_l2(out, reference_out),
-                _relative_l2(state[state_indices], reference_state[state_indices]),
-            )
-        )
+    promoted_out, promoted_state = fused_recurrent_gated_delta_rule(
+        q=_promoted_l2norm(q),
+        k=_promoted_l2norm(k),
+        v=v,
+        g=g,
+        beta=b.float().sigmoid().unsqueeze(1),
+        scale=K**-0.5,
+        initial_state=initial_state.clone(),
+        ssm_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=False,
+    )
+    promoted_errors = (
+        _relative_l2(promoted_out.to(reference_out.dtype), reference_out),
+        _relative_l2(promoted_state[state_indices], reference_state[state_indices]),
+    )
 
-    bf16_errors, promoted_errors = results
+    out = torch.empty(B, 1, HV, V, dtype=torch.bfloat16, device=device)
+    _, state = fused_recurrent_gated_delta_rule_packed_decode(
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=K**-0.5,
+        initial_state=initial_state.clone(),
+        out=out,
+        ssm_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+    )
+    bf16_errors = (
+        _relative_l2(out, reference_out),
+        _relative_l2(state[state_indices], reference_state[state_indices]),
+    )
+
     assert bf16_errors[0] < promoted_errors[0]
     assert bf16_errors[1] < promoted_errors[1]
 
@@ -141,6 +157,11 @@ def test_fused_recurrent_packed_decode_matches_reference(
     g = (-torch.exp(A_log.float()) * softplus_x).unsqueeze(1)
     beta = torch.sigmoid(b.float()).to(dtype).unsqueeze(1)
 
+    normalize_in_kernel = dtype != torch.bfloat16
+    if not normalize_in_kernel:
+        q = _bf16_l2norm(q)
+        k = _bf16_l2norm(k)
+
     out_ref, state_ref = fused_recurrent_gated_delta_rule(
         q=q,
         k=k,
@@ -152,7 +173,7 @@ def test_fused_recurrent_packed_decode_matches_reference(
         inplace_final_state=True,
         cu_seqlens=None,
         ssm_state_indices=ssm_state_indices,
-        use_qk_l2norm_in_kernel=True,
+        use_qk_l2norm_in_kernel=normalize_in_kernel,
     )
 
     # Packed path: fused gating + recurrent directly from packed mixed_qkv.

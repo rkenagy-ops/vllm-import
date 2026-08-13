@@ -367,7 +367,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
-    use_bf16_semantics: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if mixed_qkv.ndim != 2:
         raise ValueError(
@@ -493,9 +492,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-        USE_BF16_SEMANTICS=(
-            use_bf16_semantics and mixed_qkv.dtype == torch.bfloat16
-        ),
+        USE_BF16_SEMANTICS=mixed_qkv.dtype == torch.bfloat16,
         num_warps=num_warps,
         num_stages=num_stages,
     )

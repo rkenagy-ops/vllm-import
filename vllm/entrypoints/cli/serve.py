@@ -5,7 +5,11 @@ import argparse
 import sys
 import typing
 
-from vllm.entrypoints.cli._utils import VLLM_SUBCMD_PARSER_EPILOG, is_plain_help
+from vllm.entrypoints.cli._utils import (
+    VLLM_SUBCMD_PARSER_EPILOG,
+    add_serve_core_args,
+    is_plain_help,
+)
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.logger import init_logger
 
@@ -163,6 +167,7 @@ class ServeSubcommand(CLISubcommand):
                 usage="vllm serve [model_tag] [options]",
                 formatter_class=argparse.RawDescriptionHelpFormatter,
             )
+            serve_parser = add_serve_core_args(serve_parser)
         else:
             serve_parser = subparsers.add_parser(
                 self.name,

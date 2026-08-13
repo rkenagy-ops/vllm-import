@@ -179,6 +179,15 @@ def test_serve_help_imports_only_parser_dependencies():
 
     assert "Launch a local OpenAI-compatible API server" in stdout
     assert "Config Groups:" not in stdout
+    for argument in (
+        "model_tag",
+        "--headless",
+        "--api-server-count",
+        "-asc",
+        "--config",
+        "--grpc",
+    ):
+        assert argument in stdout
     assert "vllm serve --help=all" in stdout
     assert "vllm serve --help=ModelConfig" in stdout
     assert "vllm serve --help=max-model-len" in stdout

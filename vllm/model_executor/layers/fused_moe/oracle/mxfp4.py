@@ -1688,7 +1688,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
     ):
-        return convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        return convert_interleaved_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=mxfp4_backend,
             layer=layer,
             w13_weight=w13_weight,

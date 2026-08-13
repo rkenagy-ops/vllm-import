@@ -4,5 +4,4 @@ gpt-oss-20b-rocm-baseline.yaml
 gpt-oss-20b-rocm-quark-mxfp4-bf16-aiter.yaml
 gpt-oss-20b-rocm-quark-mxfp4-bf16-triton.yaml
 gpt-oss-20b-rocm-quark-mxfp4-fp8-triton.yaml
-gpt-oss-20b-rocm-online-mxfp4-fp8-triton.yaml
 gpt-oss-20b-rocm-online-mxfp4-fp4-aiter.yaml

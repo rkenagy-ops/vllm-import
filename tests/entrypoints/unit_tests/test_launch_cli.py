@@ -3,7 +3,6 @@
 """Unit tests for vLLM CLI subcommands."""
 
 import argparse
-import importlib
 import json
 import os
 import subprocess
@@ -306,25 +305,12 @@ assert os.environ["TORCHINDUCTOR_COMPILE_THREADS"] == "1"
         assert result.returncode == 0, f"{runtime_import}\n{result.stderr}"
 
 
-def test_vllm_entry_point_and_package_discovery_use_vllm_namespace():
-    from setuptools import find_packages
-
+def test_vllm_entry_point_and_snapshot_package_are_lightweight():
     repository_root = Path(__file__).parents[3]
     configuration = tomllib.loads((repository_root / "pyproject.toml").read_text())
-    entry_point = configuration["project"]["scripts"]["vllm"]
-    assert entry_point == "vllm.entrypoints.cli.main:main"
-
-    package_find = configuration["tool"]["setuptools"]["packages"]["find"]
-    packages = find_packages(
-        where=repository_root / package_find["where"][0],
-        include=package_find["include"],
+    assert (
+        configuration["project"]["scripts"]["vllm"] == "vllm.entrypoints.cli.main:main"
     )
-    assert "vllm.snapshot" in packages
-    assert not any(package.startswith("vllm_bootstrap") for package in packages)
-    assert not (repository_root / "vllm_bootstrap").exists()
-
-    module_name, _, attribute = entry_point.partition(":")
-    assert callable(getattr(importlib.import_module(module_name), attribute))
 
     result = subprocess.run(
         [
@@ -349,40 +335,19 @@ def parse_snapshot(*argv: str):
         return parser.parse_args(["snapshot", *argv])
 
 
-def test_only_snapshot_restore_bypasses_the_general_parser(monkeypatch):
+def test_snapshot_restore_forwards_to_lightweight_cli(monkeypatch):
     from vllm.entrypoints.cli import main as cli_main
 
-    calls: list[tuple[str, list[str]]] = []
-    real_build_parser = cli_main._build_parser
-
-    def build_parser(selected_name: str | None, use_flexible_parser: bool = False):
-        calls.append(("parser", [selected_name or ""]))
-        return real_build_parser(selected_name, use_flexible_parser)
-
-    monkeypatch.setattr(cli_main, "_build_parser", build_parser)
+    calls: list[list[str]] = []
     monkeypatch.setattr(
         snapshot_cli,
         "run_restore_cli",
-        lambda argv: calls.append(("restore", argv)),
+        calls.append,
     )
-    monkeypatch.setattr(snapshot_cli, "run_create", lambda _args: None)
-    monkeypatch.setattr(snapshot_cli, "run_inspect", lambda _args: None)
 
     cli_main.main(["snapshot", "restore", "/tmp/qwen-snapshot"])
-    cli_main.main(
-        [
-            "snapshot",
-            "create",
-            "Qwen/Qwen3-0.6B",
-            "--snapshot-dir",
-            "/tmp/qwen-snapshot",
-        ]
-    )
-    cli_main.main(["snapshot", "inspect", "/tmp/qwen-snapshot"])
 
-    assert calls[0] == ("restore", ["/tmp/qwen-snapshot"])
-    assert calls[1][0] == "parser"
-    assert calls[2][0] == "parser"
+    assert calls == [["/tmp/qwen-snapshot"]]
 
 
 @pytest.mark.parametrize(

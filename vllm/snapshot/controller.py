@@ -341,7 +341,7 @@ class LocalSnapshotTools:
             *engine_argv,
         ]
         child_environment = os.environ.copy()
-        child_environment["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        child_environment.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         process = subprocess.Popen(
             command,
             cwd=workdir,

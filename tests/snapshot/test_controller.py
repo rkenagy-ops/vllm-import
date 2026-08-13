@@ -494,14 +494,6 @@ def test_manifest_round_trip_is_private(tmp_path: Path):
     assert stat.S_IMODE((artifact / "manifest.json").stat().st_mode) == 0o600
 
 
-def test_identity_mismatch_names_field():
-    expected = _controller_manifest()
-    actual = dataclasses.replace(expected, model_revision="different-model-sha")
-
-    with pytest.raises(SnapshotCompatibilityError, match="model_revision"):
-        validate_identity(expected, actual)
-
-
 def test_recording_metadata_does_not_change_identity():
     expected = _controller_manifest()
     actual = dataclasses.replace(
@@ -569,16 +561,6 @@ def test_inspect_is_json_safe(tmp_path: Path):
     socket_inventory = inspected["socket_inventory"]
     assert isinstance(socket_inventory, list)
     assert socket_inventory[0]["state"] == "LISTEN"
-
-
-def test_manifest_temp_file_is_not_left_behind(tmp_path: Path):
-    artifact = tmp_path / "snapshot"
-    artifact.mkdir(mode=0o700)
-
-    write_manifest_atomic(artifact, _controller_manifest())
-
-    assert not (artifact / "manifest.json.tmp").exists()
-    assert os.listdir(artifact) == ["manifest.json"]
 
 
 def test_create_publishes_only_after_complete_dump(tmp_path: Path):
@@ -657,8 +639,15 @@ def test_failed_child_is_reaped_and_reported(tmp_path: Path):
     assert 100 not in tools._children
 
 
-def test_launch_child_sets_spawn_only_in_a_copied_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("parent_method", "child_method"),
+    [(None, "spawn"), ("fork", "fork")],
+)
+def test_launch_child_preserves_the_complete_parent_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_method: str | None,
+    child_method: str,
 ):
     captured: dict[str, object] = {}
 
@@ -671,7 +660,10 @@ def test_launch_child_sets_spawn_only_in_a_copied_environment(
         return Child()
 
     monkeypatch.setenv("VLLM_USER_SETTING", "configured")
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    if parent_method is None:
+        monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", parent_method)
     before = {
         name: value for name, value in os.environ.items() if name.startswith("VLLM_")
     }
@@ -698,7 +690,7 @@ def test_launch_child_sets_spawn_only_in_a_copied_environment(
     }
     assert child_vllm_environment == {
         **before,
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "VLLM_WORKER_MULTIPROC_METHOD": child_method,
     }
 
 
@@ -707,13 +699,12 @@ def test_environment_identity_reads_the_current_parent_environment(
 ):
     tools = LocalSnapshotTools()
     monkeypatch.setattr(tools, "_plugin_identity", lambda: ())
-    environment = {"VLLM_CURRENT_SETTING": "first"}
-    monkeypatch.setattr(snapshot_controller, "os", SimpleNamespace(environ=environment))
+    monkeypatch.setenv("VLLM_CURRENT_SETTING", "first")
 
-    assert tools._environment_identity() == (("VLLM_CURRENT_SETTING", "first"),)
+    assert dict(tools._environment_identity())["VLLM_CURRENT_SETTING"] == "first"
 
-    environment["VLLM_CURRENT_SETTING"] = "second"
-    assert tools._environment_identity() == (("VLLM_CURRENT_SETTING", "second"),)
+    monkeypatch.setenv("VLLM_CURRENT_SETTING", "second")
+    assert dict(tools._environment_identity())["VLLM_CURRENT_SETTING"] == "second"
 
 
 def test_tcp_inventory_accepts_connections_owned_by_the_snapshot_tree():

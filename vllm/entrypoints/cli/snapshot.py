@@ -63,6 +63,8 @@ def validate_create_args(args: argparse.Namespace) -> None:
         raise ValueError("snapshot create does not support TLS")
     if args.middleware:
         raise ValueError("snapshot create does not support custom middleware")
+    if args.logprobs_mode in {"raw_logits", "processed_logits"}:
+        raise ValueError("snapshot canary requires a log-probability mode")
     if (
         not include_model_state
         and getattr(args, "speculative_config", None) is not None

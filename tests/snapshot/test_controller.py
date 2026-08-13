@@ -428,7 +428,7 @@ class FakeSnapshotTools:
     def current_identity(self, manifest: SnapshotManifest) -> SnapshotManifest:
         return dataclasses.replace(manifest, **self.identity_change)
 
-    def restore(self, _artifact: Path) -> int:
+    def restore(self, _artifact: Path, _manifest: SnapshotManifest) -> int:
         self.events.append("criu-restore")
         return 100
 
@@ -866,7 +866,27 @@ def test_restore_resets_child_log_to_captured_size(
         lambda *_args, **_kwargs: SimpleNamespace(stdout="100"),
     )
 
-    assert tools.restore(artifact) == 100
+    manifest = _controller_manifest(process_tree=(100, 101), cuda_holders=(101,))
+    assert tools.restore(artifact, manifest) == 100
+
+    cleanup_calls: list[tuple[int, SnapshotManifest]] = []
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("pidfile unreadable")
+        ),
+    )
+    monkeypatch.setattr(
+        tools,
+        "cleanup",
+        lambda root_pid, restored_manifest: cleanup_calls.append(
+            (root_pid, restored_manifest)
+        ),
+    )
+    with pytest.raises(RuntimeError, match="pidfile unreadable"):
+        tools.restore(artifact, manifest)
+    assert cleanup_calls == [(100, manifest)]
 
 
 def test_restore_checks_existing_link_remap_through_open_fd(
@@ -904,7 +924,7 @@ def test_restore_checks_existing_link_remap_through_open_fd(
     monkeypatch.setattr(snapshot_controller.os, "open", replace_before_existing_open)
 
     with pytest.raises(SnapshotRestoreError, match="conflicting CRIU link remap"):
-        tools.restore(artifact)
+        tools.restore(artifact, _controller_manifest())
 
     assert target_open_count == 2
 
@@ -923,6 +943,14 @@ def test_release_refuses_an_occupied_listener(tmp_path: Path):
             tools.release(artifact, "127.0.0.1", port)
 
     assert not (artifact / "release.json").exists()
+
+    (artifact / "release.json.tmp").write_text("stale")
+    with socket.socket() as available:
+        available.bind(("127.0.0.1", 0))
+        available_port = available.getsockname()[1]
+    tools.release(artifact, "127.0.0.1", available_port)
+    assert (artifact / "release.json").is_file()
+    assert not (artifact / "release.json.tmp").exists()
 
 
 def test_http_canary_uses_ipv6_loopback_and_served_alias(

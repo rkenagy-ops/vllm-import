@@ -412,6 +412,7 @@ def test_compact_create_requires_immutable_remote_model(
             ),
             r"speculative decoding.*--include-model-state",
         ),
+        (("--logprobs-mode", "raw_logits"), "log-probability mode"),
     ],
 )
 def test_create_rejects_unsupported_runtime_features(

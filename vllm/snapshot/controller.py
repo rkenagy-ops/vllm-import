@@ -154,7 +154,7 @@ class SnapshotTools(Protocol):
 
     def current_identity(self, manifest: SnapshotManifest) -> SnapshotManifest: ...
 
-    def restore(self, artifact: Path) -> int: ...
+    def restore(self, artifact: Path, manifest: SnapshotManifest) -> int: ...
 
     def release(self, artifact: Path, host: str | None, port: int) -> None: ...
 
@@ -253,7 +253,7 @@ def restore_snapshot(
 
     root_pid: int | None = None
     try:
-        root_pid = toolset.restore(artifact)
+        root_pid = toolset.restore(artifact, manifest)
         toolset.release(artifact, args.host, args.port)
         toolset.wait_listener(root_pid, args.host, args.port)
         actual = toolset.request_oracle(args.host, args.port, manifest)
@@ -866,7 +866,7 @@ class LocalSnapshotTools:
             environment=self._environment_identity(),
         )
 
-    def restore(self, artifact: Path) -> int:
+    def restore(self, artifact: Path, manifest: SnapshotManifest) -> int:
         release = artifact / "release.json"
         release.unlink(missing_ok=True)
         pidfile = artifact / "restored.pid"
@@ -890,7 +890,24 @@ class LocalSnapshotTools:
                 str(pidfile),
             ],
         )
-        return int(self._run([*self._privileged(), "cat", str(pidfile)]).stdout)
+        expected_root_pid = manifest.process_tree[0]
+        try:
+            restored_pid = int(
+                self._run([*self._privileged(), "cat", str(pidfile)]).stdout
+            )
+            if restored_pid != expected_root_pid:
+                raise SnapshotRestoreError(
+                    "restored PID does not match the captured process tree"
+                )
+            return restored_pid
+        except BaseException:
+            try:
+                self.cleanup(expected_root_pid, manifest)
+            except BaseException as cleanup_error:
+                raise SnapshotRestoreError(
+                    "restored PID acquisition failed and cleanup did not complete"
+                ) from cleanup_error
+            raise
 
     def release(self, artifact: Path, host: str | None, port: int) -> None:
         if not 1 <= port <= 65535:
@@ -908,21 +925,26 @@ class LocalSnapshotTools:
 
         path = artifact / "release.json"
         temporary = artifact / "release.json.tmp"
+        temporary.unlink(missing_ok=True)
         payload = json.dumps(
             {"release": True, "host": host, "port": port},
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(payload)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
+        try:
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(payload)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
     def _connect_host(self, host: str | None) -> str:
         if not host or host == "0.0.0.0":

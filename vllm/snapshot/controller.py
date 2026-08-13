@@ -334,9 +334,9 @@ class LocalSnapshotTools:
             "-m",
             "vllm.snapshot.server",
             "--ready-file",
-            "ready.json",
+            str(workdir / "ready.json"),
             "--release-file",
-            "release.json",
+            str(workdir / "release.json"),
             "--release-timeout-s",
             str(self.timeout_s),
             *(["--include-model-state"] if include_model_state else []),
@@ -347,7 +347,6 @@ class LocalSnapshotTools:
         child_environment.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         process = subprocess.Popen(
             command,
-            cwd=workdir,
             env=child_environment,
             stdin=subprocess.DEVNULL,
             stdout=log_file,

@@ -633,8 +633,13 @@ def test_launch_child_preserves_the_complete_parent_environment(
     )
 
     child_environment = captured["env"]
+    command = captured["command"]
     assert isinstance(child_environment, dict)
+    assert isinstance(command, list)
     assert root_pid == 123
+    assert str(tmp_path / "ready.json") in command
+    assert str(tmp_path / "release.json") in command
+    assert "cwd" not in captured
     assert child_environment["VLLM_USER_SETTING"] == "configured"
     assert child_environment["SNAPSHOT_UNRELATED_SETTING"] == "preserved"
     assert child_environment["VLLM_WORKER_MULTIPROC_METHOD"] == child_method

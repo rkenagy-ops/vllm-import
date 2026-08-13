@@ -50,7 +50,7 @@ from vllm.snapshot.server import (
     wait_for_release_marker,
     write_ready_atomic,
 )
-from vllm.snapshot.types import Oracle
+from vllm.snapshot.types import Oracle, oracles_match
 
 
 def _oracle(
@@ -462,7 +462,7 @@ def _controller_manifest(**changes: object) -> SnapshotManifest:
         cuda_runtime="12.9",
         driver_version="575.57.08",
         criu_version="4.1",
-        cuda_checkpoint_version="575.57.08",
+        cuda_checkpoint_sha256="a" * 64,
         kernel_release="6.8.0",
         host_id="host-a",
         gpu_name="NVIDIA A10",
@@ -557,7 +557,7 @@ def test_inspect_is_json_safe(tmp_path: Path):
     inspected = inspect_snapshot(artifact)
 
     assert inspected.pop("support_boundary") == "same-host Linux x86_64 TP1"
-    assert inspected.pop("trusted_private_artifact") is True
+    assert inspected.pop("private_artifact_path_validated") is True
     assert inspected == dataclasses.asdict(_controller_manifest())
     json.dumps(inspected)
 
@@ -579,6 +579,15 @@ def test_restore_mismatch_stops_before_criu(tmp_path: Path):
 
 
 def test_restore_logprob_tolerance_and_mismatch_cleanup(tmp_path: Path):
+    assert oracles_match(
+        _oracle(sampled_token_logprob=-100.0),
+        _oracle(sampled_token_logprob=-100.0005),
+    )
+    assert not oracles_match(
+        _oracle(sampled_token_logprob=-100.0),
+        _oracle(sampled_token_logprob=-100.01),
+    )
+
     target = tmp_path / "snapshot"
     target.mkdir(mode=0o700)
     write_manifest_atomic(target, _controller_manifest())
@@ -739,6 +748,7 @@ def test_manifest_records_engine_argv_and_distinct_revisions(
 
     assert manifest.source_revision == "source-sha"
     assert manifest.binary_revision == "binary-build"
+    assert manifest.cuda_checkpoint_sha256 == "checkpoint-sha"
     assert manifest.engine_argv == (
         "Qwen/Qwen3-0.6B",
         "--dtype",

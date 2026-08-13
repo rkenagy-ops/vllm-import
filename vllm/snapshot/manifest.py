@@ -45,7 +45,7 @@ class SnapshotManifest:
     cuda_runtime: str
     driver_version: str
     criu_version: str
-    cuda_checkpoint_version: str
+    cuda_checkpoint_sha256: str
     kernel_release: str
     host_id: str
     gpu_name: str
@@ -230,5 +230,5 @@ def read_manifest(path: Path) -> SnapshotManifest:
 def inspect_snapshot(path: Path) -> dict[str, object]:
     inspected = dataclasses.asdict(read_manifest(path))
     inspected["support_boundary"] = "same-host Linux x86_64 TP1"
-    inspected["trusted_private_artifact"] = True
+    inspected["private_artifact_path_validated"] = True
     return inspected

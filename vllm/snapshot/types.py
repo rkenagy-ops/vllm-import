@@ -31,7 +31,7 @@ def oracles_match(expected: Oracle, actual: Oracle) -> bool:
         and math.isclose(
             expected.sampled_token_logprob,
             actual.sampled_token_logprob,
-            rel_tol=1e-3,
-            abs_tol=1e-6,
+            rel_tol=0.0,
+            abs_tol=1e-3,
         )
     )

@@ -516,11 +516,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
     @cached_property
     def _model_pad_prompt_tokens(self) -> int | None:
-        mm_processor = self.mm_processor
-        if mm_processor is None:
-            return None
-
-        return mm_processor.info.default_tok_params.pad_prompt_tokens
+        return self.default_cmpl_tok_params.pad_prompt_tokens
 
     def _apply_default_padding(
         self,

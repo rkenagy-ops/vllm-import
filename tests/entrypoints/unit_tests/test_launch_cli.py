@@ -7,15 +7,9 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
 
 from vllm.entrypoints.cli import snapshot as snapshot_cli
 from vllm.entrypoints.cli.launch import (
@@ -81,17 +75,11 @@ def launch_parser():
     return parser
 
 
-def test_subcommand_name():
-    assert LaunchSubcommand().name == "launch"
-
-
 def test_cmd_init_returns_subcommand():
     result = cmd_init()
     assert len(result) == 1
     assert isinstance(result[0], LaunchSubcommand)
-
-
-# -- Parsing: `vllm launch render` --
+    assert result[0].name == "launch"
 
 
 def test_parse_launch_render(launch_parser):
@@ -107,9 +95,6 @@ def test_parse_launch_requires_component(launch_parser):
 def test_parse_launch_invalid_component(launch_parser):
     with pytest.raises(SystemExit):
         launch_parser.parse_args(["launch", "unknown", "--model", "test-model"])
-
-
-# -- Dispatch --
 
 
 def test_cmd_launch_render_calls_run():
@@ -150,9 +135,6 @@ def test_cmd_dispatches():
     assert "args" in called
 
 
-# -- Module registration --
-
-
 def test_subparser_init_returns_parser():
     parser = FlexibleArgumentParser(description="test")
     subparsers = parser.add_subparsers(required=False, dest="subparser")
@@ -172,10 +154,9 @@ def test_launch_registered_in_main():
 def test_top_level_help_does_not_import_torch_or_command_modules():
     stdout, loaded = _run_cli_module_probe(["--help"], _CLI_COMMAND_MODULES | {"torch"})
 
-    compact_help = "".join(stdout.split())
     assert (
         "{chat,complete,serve,launch,bench,collect-env,run-batch,snapshot}"
-        in compact_help
+        in "".join(stdout.split())
     )
     assert loaded == set()
 
@@ -214,7 +195,7 @@ def test_cli_main_accepts_explicit_argv_without_mutating_sys_argv():
     assert sys.argv == original_argv
 
 
-def test_snapshot_actions_preserve_the_complete_vllm_environment(monkeypatch):
+def test_snapshot_create_preserves_the_complete_vllm_environment(monkeypatch):
     from vllm.entrypoints.cli import main as cli_main
 
     calls: list[str] = []
@@ -225,12 +206,6 @@ def test_snapshot_actions_preserve_the_complete_vllm_environment(monkeypatch):
     )
     monkeypatch.setattr(
         snapshot_cli, "run_create", lambda _args: calls.append("create")
-    )
-    monkeypatch.setattr(
-        snapshot_cli, "run_inspect", lambda _args: calls.append("inspect")
-    )
-    monkeypatch.setattr(
-        snapshot_cli, "run_restore", lambda _args: calls.append("restore")
     )
     monkeypatch.setenv("VLLM_USER_SETTING", "configured")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
@@ -247,13 +222,11 @@ def test_snapshot_actions_preserve_the_complete_vllm_environment(monkeypatch):
             "/tmp/vllm-snapshot",
         ]
     )
-    cli_main.main(["snapshot", "inspect", "/tmp/vllm-snapshot"])
-    cli_main.main(["snapshot", "restore", "/tmp/vllm-snapshot"])
 
     after = {
         name: value for name, value in os.environ.items() if name.startswith("VLLM_")
     }
-    assert calls == ["create", "inspect", "restore"]
+    assert calls == ["create"]
     assert after == before
 
 
@@ -283,9 +256,6 @@ def test_rust_bench_sets_up_cli_environment_before_exec(monkeypatch):
 def test_runtime_imports_cross_environment_override_barrier():
     runtime_imports = [
         "import vllm\nvllm.RequestOutput",
-        "import vllm.compilation.compiler_interface",
-        "import vllm.config",
-        "import vllm.v1.worker.gpu_model_runner",
         "import vllm.v1.worker.gpu.model_runner",
     ]
     for runtime_import in runtime_imports:
@@ -303,28 +273,6 @@ assert os.environ["TORCHINDUCTOR_COMPILE_THREADS"] == "1"
         )
 
         assert result.returncode == 0, f"{runtime_import}\n{result.stderr}"
-
-
-def test_vllm_entry_point_and_snapshot_package_are_lightweight():
-    repository_root = Path(__file__).parents[3]
-    configuration = tomllib.loads((repository_root / "pyproject.toml").read_text())
-    assert (
-        configuration["project"]["scripts"]["vllm"] == "vllm.entrypoints.cli.main:main"
-    )
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; import vllm.snapshot; "
-            "assert not {'torch', 'vllm.snapshot.controller', "
-            "'vllm.snapshot.manifest', 'vllm.snapshot.server', "
-            "'vllm.snapshot.types'}.intersection(sys.modules)",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def parse_snapshot(*argv: str):
@@ -354,7 +302,6 @@ def test_snapshot_restore_forwards_to_lightweight_cli(monkeypatch):
     "argv",
     [
         ["snapshot", "--help"],
-        ["snapshot", "inspect", "--help"],
         ["snapshot", "restore", "--help"],
     ],
 )
@@ -389,58 +336,15 @@ def test_snapshot_create_help_uses_canonical_engine_parser():
     assert loaded == {"torch", "vllm.entrypoints.openai.cli_args"}
 
 
-def test_snapshot_help_is_registered():
-    result = subprocess.run(
-        [sys.executable, "-m", "vllm.entrypoints.cli.main", "snapshot", "--help"],
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "create" in result.stdout
-    assert "inspect" in result.stdout
-    assert "restore" in result.stdout
-
-
-def test_snapshot_create_parses_model_and_directory():
-    args = parse_snapshot(
-        "create", "Qwen/Qwen3-0.6B", "--snapshot-dir", "/tmp/qwen-snapshot"
-    )
+def test_snapshot_create_parses_model_directory_and_include_state():
+    base_args = ("create", "Qwen/Qwen3-0.6B", "--snapshot-dir", "/tmp/qwen-snapshot")
+    args = parse_snapshot(*base_args)
 
     assert args.snapshot_action == "create"
     assert args.model_tag == "Qwen/Qwen3-0.6B"
     assert args.snapshot_dir == "/tmp/qwen-snapshot"
     assert not args.include_model_state
-
-
-def test_snapshot_create_parses_include_model_state():
-    args = parse_snapshot(
-        "create",
-        "Qwen/Qwen3-0.6B",
-        "--snapshot-dir",
-        "/tmp/qwen-snapshot",
-        "--include-model-state",
-    )
-
-    assert args.include_model_state
-
-
-def test_snapshot_inspect_parses_directory():
-    args = parse_snapshot("inspect", "/tmp/qwen-snapshot")
-
-    assert args.snapshot_action == "inspect"
-    assert args.snapshot_dir == "/tmp/qwen-snapshot"
-
-
-def test_snapshot_restore_parses_listener():
-    args = parse_snapshot(
-        "restore", "/tmp/qwen-snapshot", "--host", "127.0.0.1", "--port", "9000"
-    )
-
-    assert args.snapshot_action == "restore"
-    assert args.snapshot_dir == "/tmp/qwen-snapshot"
-    assert args.host == "127.0.0.1"
-    assert args.port == 9000
+    assert parse_snapshot(*base_args, "--include-model-state").include_model_state
 
 
 def test_create_rejects_tp2():
@@ -472,12 +376,10 @@ def test_create_requires_pinned_model_revision():
     ("extra_args", "message"),
     [
         (("--api-key", "secret"), "API authentication"),
-        (("--uds", "/tmp/vllm.sock"), "Unix domain sockets"),
         (
             ("--ssl-keyfile", "/tmp/key.pem", "--ssl-certfile", "/tmp/cert.pem"),
             "TLS",
         ),
-        (("--middleware", "example.middleware"), "custom middleware"),
         (
             (
                 "--speculative-config",

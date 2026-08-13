@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
+import importlib
+import importlib.abc
 import os
 
 from vllm import _environment
 
-importlib = _environment.importlib
 _get_torch_cuda_version = _environment._get_torch_cuda_version
 
 
@@ -635,8 +636,6 @@ def _patch_cpp_indirect_assert_if_needed():
     if target_name in sys.modules:
         _apply_cpp_indirect_assert_patch()
         return
-
-    import importlib.abc
 
     class _CppCodegenPatchFinder(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path, target=None):

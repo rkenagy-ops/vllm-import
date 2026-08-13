@@ -8,7 +8,7 @@ import importlib.metadata
 import sys
 from importlib.util import find_spec
 
-from vllm.entrypoints.cli._utils import PARSER_EPILOG, is_plain_help
+from vllm.entrypoints.cli._utils import VLLM_SUBCMD_PARSER_EPILOG, is_plain_help
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -73,7 +73,7 @@ def _build_parser(selected_name: str | None, use_flexible_parser: bool = False):
 
     parser = parser_class(
         description="vLLM CLI",
-        epilog=PARSER_EPILOG.format(subcmd="[subcommand]"),
+        epilog=VLLM_SUBCMD_PARSER_EPILOG.format(subcmd="[subcommand]"),
     )
     parser.add_argument(
         "-v",
@@ -120,8 +120,6 @@ def _run_cli(argv: list[str]) -> None:
     selected_name = _selected_command(argv)
     if selected_name == "bench":
         benchmark_module = importlib.import_module(_COMMANDS["bench"][0])
-        if argv[:2] == ["bench", "serve"] and benchmark_module.envs.VLLM_USE_RUST_BENCH:
-            _setup_cli_environment()
         benchmark_module.maybe_exec_rust_bench()
 
         logger.debug(

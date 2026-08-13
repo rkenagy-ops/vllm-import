@@ -193,32 +193,12 @@ def test_serve_help_imports_only_parser_dependencies():
         ["serve", "--help"], _CLI_COMMAND_MODULES | runtime_modules
     )
 
-    assert "Config Groups:" in stdout
+    assert "Launch a local OpenAI-compatible API server" in stdout
+    assert "Config Groups:" not in stdout
     assert "vllm serve --help=all" in stdout
     assert "vllm serve --help=ModelConfig" in stdout
     assert "vllm serve --help=max-model-len" in stdout
     assert loaded == {"vllm.entrypoints.cli.serve"}
-
-
-def test_lightweight_serve_help_groups_match_full_parser():
-    script = """
-from vllm.entrypoints.cli.serve import _CONFIG_GROUPS
-from vllm.entrypoints.openai.cli_args import make_arg_parser
-from vllm.utils.argparse_utils import FlexibleArgumentParser
-
-parser = make_arg_parser(FlexibleArgumentParser())
-full_parser_groups = {
-    group.title
-    for group in parser._action_groups
-    if group.title not in {"positional arguments", "options"}
-}
-assert full_parser_groups == {title for title, _ in _CONFIG_GROUPS}
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True
-    )
-
-    assert result.returncode == 0, result.stderr
 
 
 def test_cli_main_accepts_explicit_argv_without_mutating_sys_argv():
@@ -246,6 +226,29 @@ def test_snapshot_dispatch_uses_cli_environment_setup(monkeypatch):
     cli_main.main(["snapshot", "inspect", "/tmp/vllm-snapshot"])
 
     assert calls == ["setup", "inspect"]
+
+
+def test_rust_bench_sets_up_cli_environment_before_exec(monkeypatch):
+    from vllm.entrypoints.cli.benchmark import main as benchmark_main
+    from vllm.entrypoints.serve.utils import api_utils
+
+    calls: list[str | tuple[str, list[str]]] = []
+    monkeypatch.setattr(sys, "argv", ["vllm", "bench", "serve", "--port", "8000"])
+    monkeypatch.setattr(benchmark_main.envs, "VLLM_USE_RUST_BENCH", True)
+    monkeypatch.setattr(benchmark_main.envs, "VLLM_RUST_FRONTEND_PATH", "/vllm-rs")
+    monkeypatch.setattr(api_utils, "cli_env_setup", lambda: calls.append("setup"))
+    monkeypatch.setattr(
+        benchmark_main.os,
+        "execv",
+        lambda path, argv: calls.append((path, argv)),
+    )
+
+    benchmark_main.maybe_exec_rust_bench()
+
+    assert calls == [
+        "setup",
+        ("/vllm-rs", ["/vllm-rs", "bench", "serve", "--port", "8000"]),
+    ]
 
 
 def test_runtime_imports_cross_environment_override_barrier():

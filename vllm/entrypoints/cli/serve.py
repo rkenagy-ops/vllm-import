@@ -5,7 +5,7 @@ import argparse
 import sys
 import typing
 
-from vllm.entrypoints.cli._utils import PARSER_EPILOG, is_plain_help
+from vllm.entrypoints.cli._utils import VLLM_SUBCMD_PARSER_EPILOG, is_plain_help
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.logger import init_logger
 
@@ -23,47 +23,6 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 --help=ModelConfig, --help=Frontend)
   Use `--help=all` to show all available flags at once.
 """
-
-# Keep this index in sync with the groups registered by make_arg_parser. Rich
-# help and real dispatch still use that canonical parser; only plain help uses
-# this copy so it can avoid importing the runtime graph.
-_CONFIG_GROUPS = (
-    ("Frontend", "Arguments for the OpenAI-compatible frontend server."),
-    ("ModelConfig", "Configuration for the model."),
-    ("LoadConfig", "Configuration for loading the model weights."),
-    ("AttentionConfig", "Configuration for attention mechanisms in vLLM."),
-    ("MambaConfig", "Configuration for Mamba SSM backends."),
-    (
-        "StructuredOutputsConfig",
-        "Dataclass which contains structured outputs config for the engine.",
-    ),
-    ("ParallelConfig", "Configuration for the distributed execution."),
-    ("CacheConfig", "Configuration for the KV cache."),
-    (
-        "OffloadConfig",
-        "Configuration for model weight offloading to reduce GPU memory usage.",
-    ),
-    ("MultiModalConfig", "Controls the behavior of multimodal models."),
-    ("LoRAConfig", "Configuration for LoRA."),
-    (
-        "ObservabilityConfig",
-        "Configuration for observability - metrics and tracing.",
-    ),
-    ("SchedulerConfig", "Scheduler configuration."),
-    ("CompilationConfig", "Configuration for compilation."),
-    (
-        "KernelConfig",
-        "Configuration for kernel selection and warmup behavior.",
-    ),
-    ("VllmConfig", "Dataclass containing all vLLM-related configuration."),
-)
-
-
-def _lightweight_help_description() -> str:
-    groups = "\n".join(
-        f"  {title:<24}{description}" for title, description in _CONFIG_GROUPS
-    )
-    return f"{DESCRIPTION}\nConfig Groups:\n{groups}"
 
 
 class ServeSubcommand(CLISubcommand):
@@ -195,26 +154,27 @@ class ServeSubcommand(CLISubcommand):
         self, subparsers: argparse._SubParsersAction
     ) -> FlexibleArgumentParser:
         plain_help = is_plain_help(sys.argv[1:])
-        parser_kwargs = {
-            "help": "Launch a local OpenAI-compatible API server to serve LLM "
-            "completions via HTTP.",
-            "description": _lightweight_help_description()
-            if plain_help
-            else DESCRIPTION,
-            "usage": "vllm serve [model_tag] [options]",
-        }
         if plain_help:
-            parser_kwargs["formatter_class"] = argparse.RawDescriptionHelpFormatter
-        serve_parser = subparsers.add_parser(
-            self.name,
-            **parser_kwargs,
-        )
-
-        if not plain_help:
+            serve_parser = subparsers.add_parser(
+                self.name,
+                help="Launch a local OpenAI-compatible API server to serve LLM "
+                "completions via HTTP.",
+                description=DESCRIPTION,
+                usage="vllm serve [model_tag] [options]",
+                formatter_class=argparse.RawDescriptionHelpFormatter,
+            )
+        else:
+            serve_parser = subparsers.add_parser(
+                self.name,
+                help="Launch a local OpenAI-compatible API server to serve LLM "
+                "completions via HTTP.",
+                description=DESCRIPTION,
+                usage="vllm serve [model_tag] [options]",
+            )
             from vllm.entrypoints.openai.cli_args import make_arg_parser
 
             serve_parser = make_arg_parser(serve_parser)
-        serve_parser.epilog = PARSER_EPILOG.format(subcmd=self.name)
+        serve_parser.epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)
         return serve_parser
 
 

@@ -174,11 +174,12 @@ async def test_compact_snapshot_rehearses_and_rebuilds_state_before_http_bind():
     ]
 
 
-@pytest.mark.parametrize("failure", ["mismatch", "reload"])
+@pytest.mark.parametrize("failure", ["mismatch", "reload", "release-1", "release-2"])
 @pytest.mark.asyncio
 async def test_compact_rehearsal_failure_prevents_ready(failure: str):
     events: list[str] = []
     canary_count = 0
+    release_count = 0
 
     @asynccontextmanager
     async def engine_context():
@@ -187,7 +188,7 @@ async def test_compact_rehearsal_failure_prevents_ready(failure: str):
     async def run_canary(_engine: object) -> Oracle:
         nonlocal canary_count
         canary_count += 1
-        if canary_count == 2:
+        if canary_count == 2 and failure == "mismatch":
             return _oracle(token_ids=(42,), text=" Lyon")
         return _oracle()
 
@@ -195,7 +196,19 @@ async def test_compact_rehearsal_failure_prevents_ready(failure: str):
         if failure == "reload":
             raise RuntimeError("reload failed")
 
-    with pytest.raises(SnapshotCanaryError, match="--include-model-state"):
+    async def release_state(_engine: object) -> None:
+        nonlocal release_count
+        release_count += 1
+        if failure == f"release-{release_count}":
+            raise RuntimeError(f"{failure} failed")
+
+    guidance = "retry create with --include-model-state"
+    message = (
+        f"compact snapshot rehearsal changed canary output; {guidance}"
+        if failure == "mismatch"
+        else f"compact snapshot rehearsal failed; {guidance}"
+    )
+    with pytest.raises(SnapshotCanaryError, match=message):
         await run_snapshot_child(
             engine_context=engine_context(),
             run_canary=run_canary,
@@ -203,7 +216,7 @@ async def test_compact_rehearsal_failure_prevents_ready(failure: str):
             write_ready=lambda _oracle: events.append("ready-written"),
             wait_for_release=_return_none,
             bind_and_serve=lambda _engine: _return_none(),
-            release_reloadable_state=lambda _engine: _return_none(),
+            release_reloadable_state=release_state,
             restore_reloadable_state=restore_state,
         )
 

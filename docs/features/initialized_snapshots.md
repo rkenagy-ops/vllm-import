@@ -2,9 +2,9 @@
 
 Initialized engine snapshots are an experimental way to trade local disk space
 and host privileges for a faster vLLM activation. Snapshot creation initializes
-the engine and verifies one generated token before CRIU captures the process
-tree and CUDA state. Restore validates the saved environment, restores the
-engine, binds the HTTP server, and verifies the same token before returning.
+the engine and verifies deterministic generation before CRIU captures the
+process tree and CUDA state. Restore validates the saved environment, restores
+the engine, binds the HTTP server, and verifies the same token before returning.
 
 This path is intended for repeatedly activating the same model and engine
 configuration on the same machine. It is not a portable model artifact.
@@ -32,9 +32,10 @@ Snapshots currently require all of the following:
 - An installed vLLM build or a clean editable Git checkout. Snapshot creation
   and restore reject tracked or untracked source changes because a commit SHA
   alone cannot identify their contents.
-- Enough local disk for the captured process and CUDA state. The default mode
-  captures the initialized model state; `--minimize-snapshot-state` trades a
-  smaller artifact for reloading model files during restore.
+- Enough local disk for the captured process and CUDA state. Compact capture is
+  the default, so the recorded model files must remain available for weight
+  reload after restore. `--include-model-state` captures the initialized model
+  and KV state instead.
 
 Set `CRIU_CUDA_PLUGIN_DIR` to the directory containing `cuda_plugin.so`:
 
@@ -47,17 +48,20 @@ export CRIU_CUDA_PLUGIN_DIR=/path/to/criu/plugins
 Pass normal `vllm serve` engine arguments after the model name:
 
 ```bash
-VLLM_NO_USAGE_STATS=1 vllm snapshot create Qwen/Qwen3-0.6B \
+vllm snapshot create Qwen/Qwen3-0.6B \
   --snapshot-dir /var/lib/vllm/snapshots/qwen3-0.6b \
   --revision c1899de289a04d12100db370d81485cdf75e47ca \
   --dtype float16 \
   --max-model-len 512
 ```
 
-The command initializes the engine, runs a correctness canary, writes the
-snapshot, and stops the source process tree. The artifact is published by an
-atomic manifest write only after the CRIU dump completes. Snapshot creation is
-an offline preparation step and is not part of the restore latency.
+The command initializes the engine and runs a correctness canary. In the
+default compact mode, it then releases the model-weight and KV-cache
+allocations, reloads them, reruns the canary, and requires the result to match
+before releasing those allocations again for capture. The artifact is
+published by an atomic manifest write only after the CRIU dump completes, and
+the source process tree is then stopped. Snapshot creation is an offline
+preparation step and is not part of the restore latency.
 
 The artifact contains process memory, CUDA state, engine arguments, a recorded
 software and hardware compatibility identity, and the canary output. This is a
@@ -65,37 +69,38 @@ strict compatibility check over the recorded fields, not a cryptographic proof
 of every installed binary. Treat the artifact as sensitive data. vLLM creates
 the snapshot directory with mode `0700` and its manifest with mode `0600`.
 
-### Minimize the captured state
+### Include full model state
 
-Use `--minimize-snapshot-state` when model files will remain available on the
-same host and a smaller artifact is more important than making restore
-independent of those files:
+Compact mode is the default. It reloads weights from the recorded model files
+and recreates the KV cache after restore, before binding the HTTP server. Those
+model files must remain available for every restore.
+
+Use the full-state escape hatch `--include-model-state` when restore must be
+independent of the model files or compact rehearsal fails:
 
 ```bash
-VLLM_NO_USAGE_STATS=1 vllm snapshot create Qwen/Qwen3-0.6B \
-  --snapshot-dir /var/lib/vllm/snapshots/qwen3-0.6b-minimized \
+vllm snapshot create Qwen/Qwen3-0.6B \
+  --snapshot-dir /var/lib/vllm/snapshots/qwen3-0.6b-full \
   --revision c1899de289a04d12100db370d81485cdf75e47ca \
   --dtype float16 \
   --max-model-len 512 \
-  --minimize-snapshot-state
+  --include-model-state
 ```
 
-This mode releases model-weight and KV-cache allocations after the correctness
-canary and before capture. After restore, vLLM reloads the weights from the
-recorded model files and recreates the KV cache before binding the HTTP server.
-Sleep mode is enabled automatically for the snapshot child.
+This mode captures the initialized model and KV state. Compact mode currently
+rejects speculative decoding; `--include-model-state` permits it.
 
 The tradeoff depends on storage state. Warm model-file pages can make the
-smaller artifact both cheaper to store and faster to activate, while cold or
-slow storage can make weight reload slower than restoring the complete process
-image. Measure both modes with the page-cache state that represents the target
-deployment.
+compact artifact both cheaper to store and faster to activate, while cold or
+slow storage can make weight reload slower than restoring the full-state
+process image. Measure both modes with the page-cache state that represents the
+target deployment.
 
-This mode has been validated on dense float16 TP1 models. Other model formats
-depend on their existing sleep level 2 weight-reload support and have not been
-validated by this snapshot path. The restore command checks the first generated
-token against the snapshot canary and tears down the restored process tree if
-the result differs.
+Compact mode has been validated on dense float16 TP1 models. Other model
+formats depend on their existing sleep level 2 weight-reload support and have
+not been validated by this snapshot path. The restore command checks the first
+generated token against the snapshot canary and tears down the restored process
+tree if the result differs.
 
 ## Inspect a snapshot
 

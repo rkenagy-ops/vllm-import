@@ -315,24 +315,26 @@ async def run_snapshot_child(
         oracle = await run_canary(engine)
         validate_oracle(oracle)
         if release_reloadable_state is not None:
-            await release_reloadable_state(engine)
             try:
+                await release_reloadable_state(engine)
                 if restore_reloadable_state is None:
                     raise RuntimeError("compact snapshot restore callback is missing")
                 await restore_reloadable_state(engine)
                 rehearsal_oracle = await run_canary(engine)
                 validate_oracle(rehearsal_oracle)
+                if not oracles_match(oracle, rehearsal_oracle):
+                    raise SnapshotCanaryError(
+                        "compact snapshot rehearsal changed canary output; retry "
+                        "create with --include-model-state"
+                    )
+                await release_reloadable_state(engine)
+            except SnapshotCanaryError:
+                raise
             except Exception as error:
                 raise SnapshotCanaryError(
                     "compact snapshot rehearsal failed; retry create with "
                     "--include-model-state"
                 ) from error
-            if not oracles_match(oracle, rehearsal_oracle):
-                raise SnapshotCanaryError(
-                    "compact snapshot rehearsal changed canary output; retry create "
-                    "with --include-model-state"
-                )
-            await release_reloadable_state(engine)
         prepare_snapshot()
         write_ready(oracle)
         await wait_for_release()

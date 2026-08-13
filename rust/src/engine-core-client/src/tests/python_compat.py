@@ -100,6 +100,19 @@ class EngineCoreOutput(
     mm_cache_miss_hashes: list[str] | None = None
 
 
+class CustomNotification(
+    msgspec.Struct,
+    tag="custom",
+    omit_defaults=True,
+):
+    key: str
+    payload: dict[str, object] = {}
+
+
+# Union of engine-level event types; mirrors vllm/v1/notifications.py.
+EngineNotification = CustomNotification
+
+
 class EngineCoreOutputs(
     msgspec.Struct,
     array_like=True,
@@ -113,6 +126,7 @@ class EngineCoreOutputs(
     finished_requests: set[str] | None = None
     wave_complete: int | None = None
     start_wave: int | None = None
+    engine_notifications: list[EngineNotification] | None = None
 
 
 request = EngineCoreRequest(
@@ -200,6 +214,9 @@ outputs = EngineCoreOutputs(
         )
     ],
     finished_requests={"req-1"},
+    engine_notifications=[
+        CustomNotification(key="my_plugin", payload={"count": 5}),
+    ],
 )
 
 

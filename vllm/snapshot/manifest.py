@@ -53,6 +53,7 @@ class SnapshotManifest:
     gpu_name: str
     gpu_uuid: str
     model: str
+    served_model_name: str
     model_revision: str
     tokenizer_revision: str
     engine_args: tuple[tuple[str, JsonScalar], ...]
@@ -62,6 +63,7 @@ class SnapshotManifest:
     socket_inventory: tuple[SocketIdentity, ...]
     oracle_token_ids: tuple[int, ...]
     oracle_text: str
+    oracle_sampled_token_logprob: float
 
 
 _NON_IDENTITY_FIELDS = frozenset(
@@ -74,6 +76,8 @@ _NON_IDENTITY_FIELDS = frozenset(
         "socket_inventory",
         "oracle_token_ids",
         "oracle_text",
+        "oracle_sampled_token_logprob",
+        "served_model_name",
     }
 )
 

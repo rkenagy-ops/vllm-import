@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import platform
 import shutil
@@ -32,7 +33,7 @@ from vllm.snapshot.manifest import (
     validate_identity,
     write_manifest_atomic,
 )
-from vllm.snapshot.types import Oracle
+from vllm.snapshot.types import Oracle, oracles_match
 
 
 class SnapshotCreateError(RuntimeError):
@@ -256,8 +257,9 @@ def restore_snapshot(
         expected = Oracle(
             token_ids=manifest.oracle_token_ids,
             text=manifest.oracle_text,
+            sampled_token_logprob=manifest.oracle_sampled_token_logprob,
         )
-        if actual != expected:
+        if not oracles_match(expected, actual):
             raise SnapshotRestoreError(
                 f"snapshot oracle mismatch: expected={expected!r}, actual={actual!r}"
             )
@@ -364,6 +366,7 @@ class LocalSnapshotTools:
                 return Oracle(
                     token_ids=tuple(payload["token_ids"]),
                     text=payload["text"],
+                    sampled_token_logprob=payload["sampled_token_logprob"],
                 )
             process = self._children.get(root_pid)
             if process is not None and process.poll() is not None:
@@ -789,6 +792,10 @@ class LocalSnapshotTools:
         revision = str(getattr(args, "revision", None) or "")
         tokenizer_revision = str(getattr(args, "tokenizer_revision", None) or revision)
         source_revision = self._source_revision()
+        source_model = str(getattr(args, "model_tag", None) or args.model)
+        served_model_name = getattr(args, "served_model_name", None)
+        if isinstance(served_model_name, list):
+            served_model_name = served_model_name[0] if served_model_name else None
         return SnapshotManifest(
             schema_version=1,
             boundary=(
@@ -811,7 +818,8 @@ class LocalSnapshotTools:
             host_id=host_id,
             gpu_name=gpu_name,
             gpu_uuid=gpu_uuid,
-            model=str(getattr(args, "model_tag", None) or args.model),
+            model=source_model,
+            served_model_name=str(served_model_name or source_model),
             model_revision=revision,
             tokenizer_revision=tokenizer_revision,
             engine_args=(("argv", json.dumps(engine_argv)),),
@@ -821,6 +829,7 @@ class LocalSnapshotTools:
             socket_inventory=inventory.sockets,
             oracle_token_ids=oracle.token_ids,
             oracle_text=oracle.text,
+            oracle_sampled_token_logprob=oracle.sampled_token_logprob,
         )
 
     def publish(self, workdir: Path, target: Path, manifest: SnapshotManifest) -> None:
@@ -944,11 +953,12 @@ class LocalSnapshotTools:
         url_host = f"[{connect_host}]" if ":" in connect_host else connect_host
         payload = json.dumps(
             {
-                "model": manifest.model,
+                "model": manifest.served_model_name,
                 "prompt": "The capital of France is",
                 "max_tokens": 1,
                 "temperature": 0,
                 "seed": 0,
+                "logprobs": 0,
                 "return_token_ids": True,
             }
         ).encode()
@@ -960,7 +970,25 @@ class LocalSnapshotTools:
         with urllib.request.urlopen(request, timeout=120) as response:
             body = json.load(response)
         choice = body["choices"][0]
-        return Oracle(token_ids=tuple(choice["token_ids"]), text=choice["text"])
+        try:
+            sampled_token_logprob = choice["logprobs"]["token_logprobs"][0]
+        except (IndexError, KeyError, TypeError) as error:
+            raise SnapshotRestoreError(
+                "snapshot HTTP canary response is missing sampled token logprob"
+            ) from error
+        if (
+            isinstance(sampled_token_logprob, bool)
+            or not isinstance(sampled_token_logprob, (int, float))
+            or not math.isfinite(sampled_token_logprob)
+        ):
+            raise SnapshotRestoreError(
+                "snapshot HTTP canary response has non-finite sampled token logprob"
+            )
+        return Oracle(
+            token_ids=tuple(choice["token_ids"]),
+            text=choice["text"],
+            sampled_token_logprob=float(sampled_token_logprob),
+        )
 
     def cleanup(self, root_pid: int, manifest: SnapshotManifest) -> None:
         with suppress(ProcessLookupError):

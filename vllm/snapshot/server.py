@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import stat
 import sys
@@ -61,7 +62,11 @@ def write_ready_atomic(path: Path, oracle: Oracle) -> None:
     file_descriptor = os.open(temporary, flags, 0o600)
     try:
         payload = json.dumps(
-            {"token_ids": oracle.token_ids, "text": oracle.text},
+            {
+                "sampled_token_logprob": oracle.sampled_token_logprob,
+                "token_ids": oracle.token_ids,
+                "text": oracle.text,
+            },
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
@@ -140,7 +145,29 @@ def oracle_from_request_output(request_output: Any) -> Oracle:
     if not candidates:
         raise SnapshotCanaryError("canary generation returned no candidates")
     candidate = candidates[0]
-    oracle = Oracle(token_ids=tuple(candidate.token_ids), text=candidate.text)
+    token_ids = tuple(candidate.token_ids)
+    if not token_ids:
+        raise SnapshotCanaryError("snapshot canary produced no token")
+    sampled_token_id = token_ids[0]
+    try:
+        sampled_token_logprob = candidate.logprobs[0][sampled_token_id].logprob
+    except (AttributeError, IndexError, KeyError, TypeError) as error:
+        raise SnapshotCanaryError(
+            "snapshot canary did not return sampled token logprob"
+        ) from error
+    if (
+        isinstance(sampled_token_logprob, bool)
+        or not isinstance(sampled_token_logprob, (int, float))
+        or not math.isfinite(sampled_token_logprob)
+    ):
+        raise SnapshotCanaryError(
+            "snapshot canary returned non-finite sampled token logprob"
+        )
+    oracle = Oracle(
+        token_ids=token_ids,
+        text=candidate.text,
+        sampled_token_logprob=float(sampled_token_logprob),
+    )
     validate_oracle(oracle)
     return oracle
 
@@ -149,7 +176,13 @@ async def run_engine_canary(engine: Any, prompt: str) -> Oracle:
     from vllm import SamplingParams
 
     final_output = None
-    sampling_params = SamplingParams(temperature=0, max_tokens=1, seed=0)
+    sampling_params = SamplingParams(
+        temperature=0,
+        min_tokens=1,
+        max_tokens=1,
+        seed=0,
+        logprobs=0,
+    )
     async for output in engine.generate(
         prompt,
         sampling_params,

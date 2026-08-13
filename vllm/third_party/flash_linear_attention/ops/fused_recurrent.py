@@ -12,7 +12,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-from .op import exp, log
+from .op import exp, l2norm_with_rounding, log
 
 
 @triton.heuristics(
@@ -311,25 +311,8 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0).to(tl.float32)
 
     if USE_QK_L2NORM_IN_KERNEL:
-        if mixed_qkv.dtype.element_ty == tl.bfloat16:
-            input_dtype: tl.constexpr = mixed_qkv.dtype.element_ty
-            q_f32 = b_q.to(tl.float32)
-            q_sq = (q_f32 * q_f32).to(input_dtype).to(tl.float32)
-            q_sq_sum = tl.sum(q_sq).to(input_dtype)
-            q_norm_sq = (q_sq_sum.to(tl.float32) + 1e-6).to(input_dtype)
-            q_inv = tl.rsqrt(q_norm_sq.to(tl.float32)).to(input_dtype)
-            b_q = (q_f32 * q_inv.to(tl.float32)).to(input_dtype)
-            k_f32 = b_k.to(tl.float32)
-            k_sq = (k_f32 * k_f32).to(input_dtype).to(tl.float32)
-            k_sq_sum = tl.sum(k_sq).to(input_dtype)
-            k_norm_sq = (k_sq_sum.to(tl.float32) + 1e-6).to(input_dtype)
-            k_inv = tl.rsqrt(k_norm_sq.to(tl.float32)).to(input_dtype)
-            b_k = (k_f32 * k_inv.to(tl.float32)).to(input_dtype)
-        else:
-            b_q = b_q.to(tl.float32)
-            b_k = b_k.to(tl.float32)
-            b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
-            b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+        b_q = l2norm_with_rounding(b_q, 1e-6, axis=0)
+        b_k = l2norm_with_rounding(b_k, 1e-6, axis=0)
     b_q = b_q.to(tl.float32)
     b_k = b_k.to(tl.float32)
     b_q = b_q * scale

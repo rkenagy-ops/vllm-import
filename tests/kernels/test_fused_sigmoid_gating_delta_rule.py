@@ -106,7 +106,7 @@ def test_fused_sigmoid_gating_uses_bf16_semantics_by_default() -> None:
 @pytest.mark.parametrize("num_v_heads", [32])
 @pytest.mark.parametrize("head_k_dim", [128])
 @pytest.mark.parametrize("head_v_dim", [128])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_fused_sigmoid_gating_delta_rule_update_non_spec(
     tp_size: int,
     num_reqs: int,
@@ -151,7 +151,7 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
     state_indices = (torch.randperm(total_entries, dtype=torch.int32) + 1)[:num_tokens]
     cu_seqlens = torch.arange(0, num_tokens + 1, dtype=torch.int32)
 
-    beta = b.sigmoid()
+    beta = b.sigmoid() if dtype == torch.bfloat16 else b.float().sigmoid()
     g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
     normalize_in_kernel = dtype != torch.bfloat16
     reference_query = query
@@ -200,7 +200,7 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
 @pytest.mark.parametrize("head_k_dim", [128])
 @pytest.mark.parametrize("head_v_dim", [128])
 @pytest.mark.parametrize("num_speculative_tokens", [1, 3])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_fused_sigmoid_gating_delta_rule_update_spec(
     tp_size: int,
     num_reqs: int,
@@ -252,7 +252,7 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
         0, num_tokens + 1, num_speculative_tokens + 1, dtype=torch.int32
     )
 
-    beta = b.sigmoid()
+    beta = b.sigmoid() if dtype == torch.bfloat16 else b.float().sigmoid()
     g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
     normalize_in_kernel = dtype != torch.bfloat16
     reference_query = query

@@ -11,6 +11,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from .op import l2norm_with_rounding, sigmoid_with_rounding
+
 
 @triton.heuristics(
     {
@@ -133,36 +135,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * softplus_x
 
         # compute beta_output = sigmoid(b)
-        if q.dtype.element_ty == tl.bfloat16:
-            b_beta = (
-                tl.sigmoid(b_b.to(tl.float32))
-                .to(b.dtype.element_ty)
-                .to(tl.float32)
-            )
-        else:
-            b_beta = tl.sigmoid(b_b.to(tl.float32))
+        b_beta = sigmoid_with_rounding(b_b)
 
         if USE_QK_L2NORM_IN_KERNEL:
-            if q.dtype.element_ty == tl.bfloat16:
-                q_dtype: tl.constexpr = q.dtype.element_ty
-                k_dtype: tl.constexpr = k.dtype.element_ty
-                q_f32 = b_q.to(tl.float32)
-                q_sq = (q_f32 * q_f32).to(q_dtype).to(tl.float32)
-                q_sq_sum = tl.sum(q_sq).to(q_dtype)
-                q_norm_sq = (q_sq_sum.to(tl.float32) + 1e-6).to(q_dtype)
-                q_inv = tl.rsqrt(q_norm_sq.to(tl.float32)).to(q_dtype)
-                b_q = (q_f32 * q_inv.to(tl.float32)).to(q_dtype)
-                k_f32 = b_k.to(tl.float32)
-                k_sq = (k_f32 * k_f32).to(k_dtype).to(tl.float32)
-                k_sq_sum = tl.sum(k_sq).to(k_dtype)
-                k_norm_sq = (k_sq_sum.to(tl.float32) + 1e-6).to(k_dtype)
-                k_inv = tl.rsqrt(k_norm_sq.to(tl.float32)).to(k_dtype)
-                b_k = (k_f32 * k_inv.to(tl.float32)).to(k_dtype)
-            else:
-                b_q = b_q.to(tl.float32)
-                b_k = b_k.to(tl.float32)
-                b_q = b_q * (tl.rsqrt(tl.sum(b_q * b_q) + 1e-6))
-                b_k = b_k * (tl.rsqrt(tl.sum(b_k * b_k) + 1e-6))
+            b_q = l2norm_with_rounding(b_q, 1e-6, axis=0)
+            b_k = l2norm_with_rounding(b_k, 1e-6, axis=0)
         b_q = b_q.to(tl.float32)
         b_k = b_k.to(tl.float32)
         b_q = b_q * scale

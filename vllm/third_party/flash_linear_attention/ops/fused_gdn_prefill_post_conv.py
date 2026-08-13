@@ -15,6 +15,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from .op import l2norm_with_rounding, sigmoid_with_rounding
+
 
 @triton.jit
 def _fused_post_conv_kernel(
@@ -82,35 +84,8 @@ def _fused_post_conv_kernel(
         k_vals = tl.load(mixed_qkv_ptr + k_offsets, mask=mask_2d, other=0)
 
         if APPLY_L2NORM:
-            if mixed_qkv_ptr.dtype.element_ty == tl.bfloat16:
-                input_dtype: tl.constexpr = mixed_qkv_ptr.dtype.element_ty
-                q_f32 = q_vals.to(tl.float32)
-                q_sq = (q_f32 * q_f32).to(input_dtype).to(tl.float32)
-                q_sq_sum = tl.sum(q_sq, axis=1).to(input_dtype)
-                q_norm_sq = (q_sq_sum.to(tl.float32) + L2NORM_EPS).to(
-                    input_dtype
-                )
-                q_inv = tl.rsqrt(q_norm_sq.to(tl.float32)).to(input_dtype)
-                q_vals = (q_f32 * q_inv[:, None].to(tl.float32)).to(input_dtype)
-
-                k_f32 = k_vals.to(tl.float32)
-                k_sq = (k_f32 * k_f32).to(input_dtype).to(tl.float32)
-                k_sq_sum = tl.sum(k_sq, axis=1).to(input_dtype)
-                k_norm_sq = (k_sq_sum.to(tl.float32) + L2NORM_EPS).to(
-                    input_dtype
-                )
-                k_inv = tl.rsqrt(k_norm_sq.to(tl.float32)).to(input_dtype)
-                k_vals = (k_f32 * k_inv[:, None].to(tl.float32)).to(input_dtype)
-            else:
-                q_vals = q_vals.to(tl.float32)
-                q_sq_sum = tl.sum(q_vals * q_vals, axis=1)  # [BLOCK_T]
-                q_inv = 1.0 / tl.sqrt(q_sq_sum + L2NORM_EPS)
-                q_vals = q_vals * q_inv[:, None]
-
-                k_vals = k_vals.to(tl.float32)
-                k_sq_sum = tl.sum(k_vals * k_vals, axis=1)
-                k_inv = 1.0 / tl.sqrt(k_sq_sum + L2NORM_EPS)
-                k_vals = k_vals * k_inv[:, None]
+            q_vals = l2norm_with_rounding(q_vals, L2NORM_EPS, axis=1)
+            k_vals = l2norm_with_rounding(k_vals, L2NORM_EPS, axis=1)
 
         # Store Q
         q_out = offs_t[:, None] * stride_q_tok + i_h * K + offs_k[None, :]
@@ -164,14 +139,7 @@ def _fused_post_conv_kernel(
         if OUTPUT_G_EXP:
             g_vals = tl.exp(g_vals)
 
-        if mixed_qkv_ptr.dtype.element_ty == tl.bfloat16:
-            beta_vals = (
-                tl.sigmoid(b_vals.to(tl.float32))
-                .to(b_ptr.dtype.element_ty)
-                .to(tl.float32)
-            )
-        else:
-            beta_vals = tl.sigmoid(b_vals.to(tl.float32))
+        beta_vals = sigmoid_with_rounding(b_vals)
 
         gb_offsets = offs_t * HV + i_hv
         tl.store(g_ptr + gb_offsets, g_vals, mask=mask_t)

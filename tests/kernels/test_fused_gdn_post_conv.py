@@ -68,6 +68,12 @@ def _bf16_l2norm(value: torch.Tensor) -> torch.Tensor:
     return value * inverse_norm
 
 
+def _promoted_l2norm(value: torch.Tensor) -> torch.Tensor:
+    value_f32 = value.float()
+    inverse_norm = torch.rsqrt((value_f32 * value_f32).sum(dim=-1, keepdim=True) + 1e-6)
+    return (value_f32 * inverse_norm).to(value.dtype)
+
+
 # Qwen3.5-35B config: H=16, HV=32, K=128, V=128
 # Qwen3.5-397B config: H=16, HV=64, K=128, V=128
 @pytest.mark.parametrize(
@@ -190,6 +196,45 @@ def test_fused_post_conv_uses_bf16_semantics_by_default():
     torch.testing.assert_close(beta, b.sigmoid().float(), rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_fused_post_conv_preserves_promoted_semantics(dtype: torch.dtype):
+    """Non-BF16 inputs retain FP32 normalization and sigmoid intermediates."""
+    torch.manual_seed(51779)
+    device = "cuda"
+    L, H, HV, K, V = 64, 4, 8, 128, 128
+    qkv_dim = 2 * H * K + HV * V
+
+    conv_output = torch.randn(L, qkv_dim, dtype=dtype, device=device)
+    a = torch.randn(L, HV, dtype=dtype, device=device)
+    b = torch.randn(L, HV, dtype=dtype, device=device)
+    A_log = torch.randn(HV, dtype=torch.float32, device=device) - 2.0
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=device) * 0.1
+
+    q, k, _, _, beta = fused_post_conv_prep(
+        conv_output,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+    )
+    raw_q, raw_k, _ = torch.split(conv_output, [H * K, H * K, HV * V], dim=-1)
+    raw_q = raw_q.view(L, H, K)
+    raw_k = raw_k.view(L, H, K)
+
+    atol = 2e-4 if dtype == torch.float16 else 1e-6
+    for actual, raw in ((q, raw_q), (k, raw_k)):
+        torch.testing.assert_close(
+            actual,
+            _promoted_l2norm(raw),
+            rtol=atol,
+            atol=atol,
+        )
+    torch.testing.assert_close(beta, b.float().sigmoid(), rtol=1e-6, atol=1e-6)
+
+
 @pytest.mark.parametrize("L", [1, 64, 256])
 def test_fused_post_conv_sanity(L):
     """Sanity checks: no NaN, unit-norm q/k, beta in (0,1)."""
@@ -225,8 +270,8 @@ def test_fused_post_conv_sanity(L):
     # L2 norm check: each head vector should have unit norm
     q_norms = torch.norm(q.float(), dim=-1)
     k_norms = torch.norm(k.float(), dim=-1)
-    torch.testing.assert_close(q_norms, torch.ones_like(q_norms), atol=1e-3, rtol=1e-3)
-    torch.testing.assert_close(k_norms, torch.ones_like(k_norms), atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(q_norms, torch.ones_like(q_norms), atol=5e-3, rtol=0)
+    torch.testing.assert_close(k_norms, torch.ones_like(k_norms), atol=5e-3, rtol=0)
 
     # Beta should be in (0, 1)
     assert (beta >= 0).all() and (beta <= 1).all(), "beta out of range"

@@ -523,6 +523,22 @@ def test_artifact_paths_reject_symlinks_and_unsafe_parents(tmp_path: Path):
     with pytest.raises(SnapshotSecurityError, match="world-writable"):
         validate_artifact_root(unsafe / "snapshot", creating=True)
 
+    private_parent = tmp_path / "private-parent"
+    old_umask = os.umask(0)
+    try:
+        create_snapshot(
+            argparse.Namespace(
+                snapshot_dir=str(private_parent / "snapshot"),
+                model_tag="Qwen/Qwen3-0.6B",
+                include_model_state=True,
+            ),
+            engine_argv=("Qwen/Qwen3-0.6B",),
+            tools=FakeSnapshotTools(),
+        )
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE(private_parent.stat().st_mode) == 0o700
+
     artifact = tmp_path / "snapshot"
     artifact.mkdir(mode=0o700)
     target = tmp_path / "target.json"

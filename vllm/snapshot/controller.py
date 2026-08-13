@@ -202,8 +202,10 @@ def create_snapshot(
     if target.exists() or target.is_symlink():
         raise SnapshotCreateError(f"snapshot target already exists: {target}")
     validate_artifact_root(target, creating=True)
-    target.parent.mkdir(parents=False, exist_ok=True)
+    target.parent.mkdir(mode=0o700, parents=False, exist_ok=True)
+    validate_artifact_root(target.parent, creating=False)
     target.mkdir(mode=0o700)
+    validate_artifact_root(target, creating=False)
     published = False
     root_pid: int | None = None
     inventory: ProcessInventory | None = None

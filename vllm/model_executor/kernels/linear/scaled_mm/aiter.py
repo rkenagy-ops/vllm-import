@@ -384,6 +384,15 @@ class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             rocm_aiter_ops.is_triton_gemm_w8a8_tuned(n, k) or _on_gfx1250
         )
 
+        # bpreshuffle GEMM requires an fp8 2D weight with N and K divisible by 128.
+        # Require tuned config as fallback can trigger faults or numerical errors.
+        self._is_bpreshuffled = (
+            rocm_aiter_ops.is_linear_fp8_enabled()
+            and n % 128 == 0
+            and k % 128 == 0
+            and rocm_aiter_ops.is_blockscale_bpreshuffle_tuned(n, k)
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
 
@@ -394,6 +403,28 @@ class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             ws, attr = params.weight_scale, params.WEIGHT_SCALE
         if ws is not None and ws.dtype == torch.float8_e8m0fnu:
             replace_parameter(layer, attr, _upcast_e8m0_to_fp32(ws).contiguous())
+
+        if not self._is_bpreshuffled:
+            return
+
+        weight = params.weight
+        if (
+            weight.dim() != 2
+            or weight.dtype != current_platform.fp8_dtype()
+            or weight.shape[0] % 128 != 0
+            or weight.shape[1] % 128 != 0
+        ):
+            self._is_bpreshuffled = False
+            return
+
+        shuffled_weight = rocm_aiter_ops.shuffle_weight(
+            weight.contiguous(), layout=(16, 16)
+        )
+        replace_parameter(
+            layer,
+            params.WEIGHT,
+            torch.nn.Parameter(shuffled_weight.data, requires_grad=False),
+        )
 
     @classmethod
     def is_supported(cls, compute_capability=None):
@@ -432,6 +463,32 @@ class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                     f"(N={n}, K={k}) is not in the aiter Triton blockscale tuned list.",
                 )
         return True, None
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not self._is_bpreshuffled:
+            return super().apply_weights(layer, x, bias, **kwargs)
+
+        params = self._get_layer_params(layer)
+        Bs = (
+            params.weight_scale
+            if params.weight_scale_inv is None
+            else params.weight_scale_inv
+        )
+
+        x_2d = x.view(-1, x.shape[-1])
+        A, As = rocm_aiter_ops.group_fp8_quant(x_2d, transpose_scale=True)
+        output = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+            A, params.weight, As, Bs, output_dtype=self.config.out_dtype
+        )
+        if bias is not None:
+            output = output + bias
+        return output.view(*x.shape[:-1], params.weight.shape[0])
 
     def apply_block_scaled_mm(
         self,

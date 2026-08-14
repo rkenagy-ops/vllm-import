@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from concurrent.futures import Executor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Generic, overload
 
@@ -44,6 +46,7 @@ from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
+from ..utils.time_utils import debug_spend_time
 from .embed_utils import safe_load_prompt_embeds
 from .inputs import (
     DictPrompt,
@@ -54,6 +57,7 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
+from .paged_shm.tensor_ipc import PagedShmTensorIPC
 from .params import ChatParams, TokenizeParams
 
 if TYPE_CHECKING:
@@ -77,6 +81,10 @@ class BaseRenderer(ABC, Generic[_T]):
         self.model_config = config.model_config
         self.api_process_rank = config.parallel_config._api_process_rank
 
+        self._resources = ExitStack()
+        self._resources.callback(logger.debug, "[shutdown] BaseRenderer")
+        self._finalizer = weakref.finalize(self, self._resources.close)
+
         self.tokenizer = tokenizer
 
         # Thread pool executor for blocking tokenizer operations.  The
@@ -84,10 +92,15 @@ class BaseRenderer(ABC, Generic[_T]):
         # so it is safe to run tokenization and MM preprocessing concurrently.
         pool_workers = config.model_config.renderer_num_workers
         self._executor = ThreadPoolExecutor(max_workers=pool_workers)
+        self._resources.callback(self._executor.shutdown, wait=False)
 
         # Separate single-worker executor so tokenization never queues behind
         # MM preprocessing; must stay single-worker per #38418 (P0/P1 order).
-        self._mm_executor: Executor = ThreadPoolExecutor(max_workers=1)
+        self._mm_executor = ThreadPoolExecutor(max_workers=1)
+        self._resources.callback(self._mm_executor.shutdown, wait=False)
+
+        self._pshm_tensor_ipc = PagedShmTensorIPC(self.config.model_config)
+        self._resources.callback(self._pshm_tensor_ipc.shutdown)
 
         # Offload tokenization to the thread pool. The sync
         # ``_tokenize_prompt`` already encapsulates the unified ``__call__``
@@ -132,6 +145,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
             if mm_processor_cache:
                 self._mm_cache_stats = MultiModalCacheStats()
+                self._resources.callback(mm_processor_cache.close)
 
             # A second processor with its own processor-only cache.
             # Used by the tokenize endpoint so that tokenize-only
@@ -282,23 +296,15 @@ class BaseRenderer(ABC, Generic[_T]):
                 finally:
                     self._clear_processor_cache(self._readonly_mm_processor)
 
+        self._pshm_tensor_ipc.connect()
+
     async def clear_mm_cache_async(self) -> None:
         """Serialize clear_mm_cache through the multimodal executor to avoid
         races with concurrent process_inputs on the mm_processor_cache."""
         await self._clear_mm_cache_async()
 
     def shutdown(self) -> None:
-        mm_processor_cache = self.mm_processor_cache
-        if mm_processor_cache is not None:
-            mm_processor_cache.close()
-
-        if executor := getattr(self, "_executor", None):
-            executor.shutdown(wait=False)
-
-        if (
-            mm_executor := getattr(self, "_mm_executor", None)
-        ) is not None and mm_executor is not executor:
-            mm_executor.shutdown(wait=False)
+        self._resources.close()
 
     def get_bos_token_id(self) -> int | None:
         if self.tokenizer is None:
@@ -762,6 +768,10 @@ class BaseRenderer(ABC, Generic[_T]):
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
 
+        debug_spend_time("after mm_processor.apply")
+
+        self._pshm_tensor_ipc.write(mm_inputs)
+        debug_spend_time("after pshm_tensor_ipc.write")
         self.update_mm_cache_stats()
 
         return mm_inputs
@@ -955,6 +965,8 @@ class BaseRenderer(ABC, Generic[_T]):
         else:
             engine_input = self._process_singleton(prompt, skip_mm_cache=skip_mm_cache)
 
+        debug_spend_time("after process_for_engine")
+
         engine_input["arrival_time"] = arrival_time
 
         return engine_input
@@ -999,6 +1011,8 @@ class BaseRenderer(ABC, Generic[_T]):
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
 
         self._apply_prompt_extras(tok_prompts, prompt_extras)
+
+        debug_spend_time("after render_prompts")
 
         return [
             self.process_for_engine(prompt, arrival_time, skip_mm_cache=skip_mm_cache)

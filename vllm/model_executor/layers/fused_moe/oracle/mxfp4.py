@@ -363,7 +363,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
     )
 
 
-def _get_interleaved_priority_backends() -> list[Mxfp4MoeBackend]:
+def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
     """Available backends in priority order, BF16-act variant before
     activation-quantized variant within each vendor family."""
     _AVAILABLE_BACKENDS = [
@@ -569,7 +569,7 @@ def select_gpt_oss_mxfp4_moe_backend(
 
     # Select kernels in order of backend.
     AVAILABLE_BACKENDS = _filter_by_activation(
-        _get_interleaved_priority_backends(), requested_activation_key
+        _get_priority_backends_for_gpt_oss(), requested_activation_key
     )
 
     unsupported_reasons = []
@@ -821,10 +821,6 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     """
 
     if mxfp4_backend in {
-        Mxfp4MoeBackend.DEEPGEMM_MXFP4,
-        Mxfp4MoeBackend.MARLIN,
-        Mxfp4MoeBackend.BATCHED_MARLIN,
-        Mxfp4MoeBackend.XPU,
         Mxfp4MoeBackend.EMULATION,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
@@ -844,7 +840,13 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             _cache_permute_indices=_cache_permute_indices,
         )
 
-    if mxfp4_backend == Mxfp4MoeBackend.CPU:
+    if mxfp4_backend in {
+        Mxfp4MoeBackend.DEEPGEMM_MXFP4,
+        Mxfp4MoeBackend.MARLIN,
+        Mxfp4MoeBackend.BATCHED_MARLIN,
+        Mxfp4MoeBackend.XPU,
+        Mxfp4MoeBackend.CPU,
+    }:
         return convert_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=mxfp4_backend,
             layer=layer,

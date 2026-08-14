@@ -4,7 +4,6 @@
 import argparse
 import ast
 import dataclasses
-import fcntl
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -12,6 +11,7 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
 import signal
 import socket
@@ -20,17 +20,15 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import NoReturn, Protocol
 
 from vllm.snapshot.manifest import (
     SnapshotCompatibilityError,
     SnapshotManifest,
-    SnapshotSecurityError,
     SocketIdentity,
     validate_artifact_root,
     validate_identity,
@@ -45,6 +43,11 @@ class SnapshotCreateError(RuntimeError):
 
 class SnapshotRestoreError(RuntimeError):
     """Snapshot restore failed."""
+
+
+def _error_detail(error: BaseException) -> str:
+    message = str(error)
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,8 @@ class SnapshotTools(Protocol):
 
     def cleanup(self, root_pid: int) -> None: ...
 
+    def complete_restore(self, root_pid: int) -> None: ...
+
 
 def _remove_snapshot_option(argv: tuple[str, ...]) -> tuple[str, ...]:
     remaining: list[str] = []
@@ -272,9 +277,16 @@ def restore_snapshot(
             raise SnapshotRestoreError(
                 f"snapshot oracle mismatch: expected={expected!r}, actual={actual!r}"
             )
+        toolset.complete_restore(root_pid)
     except BaseException as error:
         if root_pid is not None:
-            toolset.cleanup(root_pid)
+            try:
+                toolset.cleanup(root_pid)
+            except BaseException as cleanup_error:
+                raise SnapshotRestoreError(
+                    f"snapshot restore failed: {_error_detail(error)}; "
+                    f"cleanup failed: {_error_detail(cleanup_error)}"
+                ) from error
         if isinstance(error, SnapshotRestoreError):
             raise
         raise SnapshotRestoreError(str(error)) from error
@@ -292,6 +304,7 @@ class LocalSnapshotTools:
         self.shm_dir = Path("/dev/shm")
         self.timeout_s = float(os.environ.get("VLLM_SNAPSHOT_TIMEOUT_S", "900"))
         self._children: dict[int, subprocess.Popen[bytes]] = {}
+        self._restored_processes: dict[int, tuple[tuple[int, int], ...]] = {}
 
     def _privileged(self) -> list[str]:
         return [] if os.geteuid() == 0 else ["sudo", "-n"]
@@ -315,6 +328,11 @@ class LocalSnapshotTools:
     def preflight(self, action: str, artifact: Path) -> None:
         if platform.system() != "Linux" or platform.machine() != "x86_64":
             raise RuntimeError("snapshot requires Linux x86_64")
+        if action == "restore" and (
+            not callable(getattr(os, "pidfd_open", None))
+            or not callable(getattr(signal, "pidfd_send_signal", None))
+        ):
+            raise RuntimeError("snapshot requires Linux pidfd support")
         for command in (self.criu, self.cuda_checkpoint, self.nvidia_smi):
             if shutil.which(command) is None:
                 raise RuntimeError(f"snapshot dependency not found: {command}")
@@ -540,32 +558,6 @@ class LocalSnapshotTools:
             if path.name.removeprefix("link_remap.").isdigit()
         }
 
-    @contextmanager
-    def _link_remap_lock(self) -> Iterator[None]:
-        path = self.shm_dir / f".vllm-snapshot-link-remap-{os.getuid()}.lock"
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            descriptor = os.open(path, flags, 0o600)
-        except OSError as error:
-            raise SnapshotSecurityError(
-                f"invalid snapshot link-remap lock: {path}"
-            ) from error
-        try:
-            metadata = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.getuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o600
-            ):
-                raise SnapshotSecurityError(f"invalid snapshot link-remap lock: {path}")
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
-
     def _capture_link_remaps(self, artifact: Path, names: set[str]) -> None:
         if not names:
             return
@@ -691,33 +683,32 @@ class LocalSnapshotTools:
         images.mkdir(mode=0o700)
         fd_map = workdir / "ignored-nvidia-fds.tsv"
         fd_map.touch(mode=0o600)
-        with self._link_remap_lock():
-            remaps_before = self._link_remap_names()
-            try:
-                self._criu(
-                    "dump",
-                    workdir,
-                    [
-                        "--tree",
-                        str(inventory.root_pid),
-                        "--images-dir",
-                        str(images),
-                        "--log-file",
-                        "dump.log",
-                        "--shell-job",
-                        "--ext-unix-sk",
-                        "--tcp-established",
-                        "--link-remap",
-                    ],
-                )
-                self._capture_link_remaps(
-                    workdir,
-                    self._link_remap_names() - remaps_before,
-                )
-            except BaseException:
-                for name in self._link_remap_names() - remaps_before:
-                    (self.shm_dir / name).unlink(missing_ok=True)
-                raise
+        remaps_before = self._link_remap_names()
+        try:
+            self._criu(
+                "dump",
+                workdir,
+                [
+                    "--tree",
+                    str(inventory.root_pid),
+                    "--images-dir",
+                    str(images),
+                    "--log-file",
+                    "dump.log",
+                    "--shell-job",
+                    "--ext-unix-sk",
+                    "--tcp-established",
+                    "--link-remap",
+                ],
+            )
+            self._capture_link_remaps(
+                workdir,
+                self._link_remap_names() - remaps_before,
+            )
+        except BaseException:
+            for name in self._link_remap_names() - remaps_before:
+                (self.shm_dir / name).unlink(missing_ok=True)
+            raise
         self._record_child_log_size(workdir)
 
     def verify_dead(self, inventory: ProcessInventory) -> None:
@@ -934,54 +925,221 @@ class LocalSnapshotTools:
             raise SnapshotRestoreError("restored PID file is invalid")
         return restored_pid
 
+    def _process_state(self, pid: int) -> tuple[int, int, int, int]:
+        payload = (Path("/proc") / str(pid) / "stat").read_text()
+        command_end = payload.rfind(")")
+        fields = payload[command_end + 2 :].split()
+        if command_end < 0 or len(fields) < 20:
+            raise ValueError(f"invalid process state for PID {pid}")
+        return (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[19]))
+
+    def _process_states(self) -> dict[int, tuple[int, int, int, int]]:
+        states: dict[int, tuple[int, int, int, int]] = {}
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                states[pid] = self._process_state(pid)
+            except (OSError, ValueError):
+                continue
+        return states
+
+    def _process_command(self, pid: int) -> tuple[str, ...]:
+        payload = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+        return tuple(
+            os.fsdecode(argument) for argument in payload.split(b"\0") if argument
+        )
+
+    def _pidfd_open(self, pid: int) -> int:
+        pidfd_open = getattr(os, "pidfd_open", None)
+        if not callable(pidfd_open):
+            raise SnapshotRestoreError("snapshot requires Linux pidfd support")
+        return pidfd_open(pid)
+
+    def _pidfd_exited(self, pidfd: int) -> bool:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        return bool(poller.poll(0))
+
+    def _pin_restored_tree(
+        self,
+        artifact: Path,
+        process_tree: tuple[int, ...],
+        cuda_holders: tuple[int, ...],
+    ) -> None:
+        root_pid = process_tree[0]
+        expected_pids = set(process_tree)
+        expected_cuda_holders = set(cuda_holders)
+        if not expected_cuda_holders or not expected_cuda_holders.issubset(
+            expected_pids
+        ):
+            raise SnapshotRestoreError(
+                "captured CUDA holders are outside the captured process tree"
+            )
+        if root_pid in self._restored_processes:
+            raise SnapshotRestoreError("restored PID already has a pinned transaction")
+        handles: list[tuple[int, int]] = []
+        try:
+            root_state = self._process_state(root_pid)
+            if root_state[1:3] != (root_pid, root_pid):
+                raise SnapshotRestoreError(
+                    "restored root is not the session and process-group leader"
+                )
+            command = self._process_command(root_pid)
+            release_file = str(artifact / "release.json")
+            if not any(
+                command[index : index + 2] == ("-m", "vllm.snapshot.server")
+                for index in range(len(command) - 1)
+            ) or not any(
+                command[index : index + 2] == ("--release-file", release_file)
+                for index in range(len(command) - 1)
+            ):
+                raise SnapshotRestoreError(
+                    "restored root command does not match the snapshot barrier"
+                )
+
+            root_pidfd = self._pidfd_open(root_pid)
+            handles.append((root_pid, root_pidfd))
+            if self._process_state(root_pid) != root_state:
+                raise SnapshotRestoreError("restored PID changed during verification")
+            if self._pidfd_exited(root_pidfd):
+                raise SnapshotRestoreError("restored root exited during verification")
+
+            first_states = self._process_states()
+            live_session = {
+                pid for pid, state in first_states.items() if state[2] == root_pid
+            }
+            if not expected_cuda_holders.issubset(live_session):
+                raise SnapshotRestoreError(
+                    "restored session is missing captured CUDA holders"
+                )
+            if live_session != expected_pids:
+                raise SnapshotRestoreError(
+                    "restored session does not match the captured process tree"
+                )
+            if first_states[root_pid] != root_state:
+                raise SnapshotRestoreError("restored PID changed during verification")
+            for pid in process_tree[1:]:
+                state = first_states[pid]
+                pidfd = self._pidfd_open(pid)
+                handles.append((pid, pidfd))
+                if self._process_state(pid) != state or self._pidfd_exited(pidfd):
+                    raise SnapshotRestoreError(
+                        "restored process tree changed during verification"
+                    )
+
+            second_states = self._process_states()
+            second_session = {
+                pid for pid, state in second_states.items() if state[2] == root_pid
+            }
+            if second_session != expected_pids or any(
+                second_states[pid] != first_states[pid] for pid in process_tree
+            ):
+                raise SnapshotRestoreError(
+                    "restored process tree changed during verification"
+                )
+        except SnapshotRestoreError:
+            for _pid, pidfd in handles:
+                with suppress(OSError):
+                    os.close(pidfd)
+            raise
+        except (OSError, ValueError) as error:
+            for _pid, pidfd in handles:
+                with suppress(OSError):
+                    os.close(pidfd)
+            raise SnapshotRestoreError(
+                "restored process tree could not be pinned"
+            ) from error
+        self._restored_processes[root_pid] = tuple(handles)
+
+    def _write_release_marker(self, artifact: Path, payload: dict[str, object]) -> None:
+        path = artifact / "release.json"
+        temporary = artifact / "release.json.tmp"
+        temporary.unlink(missing_ok=True)
+        contents = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        try:
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(contents)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+
+    def _abort_failed_restore(
+        self,
+        artifact: Path,
+        staged_remaps: dict[str, tuple[int, int]],
+        primary: BaseException,
+    ) -> NoReturn:
+        secondary: list[str] = []
+        try:
+            self._write_release_marker(artifact, {"release": False})
+        except BaseException as error:
+            secondary.append(f"abort marker failed: {_error_detail(error)}")
+        try:
+            self._rollback_link_remaps(staged_remaps)
+        except BaseException as error:
+            secondary.append(f"remap rollback failed: {_error_detail(error)}")
+        if secondary:
+            raise SnapshotRestoreError(
+                f"snapshot restore failed: {_error_detail(primary)}; "
+                + "; ".join(secondary)
+            ) from primary
+        raise primary
+
     def restore(self, artifact: Path, manifest: SnapshotManifest) -> int:
         if not manifest.process_tree:
             raise SnapshotRestoreError("captured process tree is empty")
         expected_root_pid = manifest.process_tree[0]
-        with self._link_remap_lock():
-            (artifact / "release.json").unlink(missing_ok=True)
-            pidfile = artifact / "restored.pid"
-            pidfile.unlink(missing_ok=True)
-            self._reset_child_log(artifact)
-            staged_remaps: dict[str, tuple[int, int]] = {}
-            try:
-                staged_remaps = self._restore_link_remaps(artifact)
-                try:
-                    self._criu(
-                        "restore",
-                        artifact,
-                        [
-                            "--images-dir",
-                            str(artifact / "images"),
-                            "--log-file",
-                            "restore.log",
-                            "--shell-job",
-                            "--ext-unix-sk",
-                            "--tcp-established",
-                            "--link-remap",
-                            "--restore-detached",
-                            "--pidfile",
-                            str(pidfile),
-                        ],
-                    )
-                except BaseException:
-                    try:
-                        restored_pid = self._read_restored_pid(pidfile)
-                    except SnapshotRestoreError:
-                        pass
-                    else:
-                        self.cleanup(restored_pid)
-                    raise
-                restored_pid = self._read_restored_pid(pidfile)
-                if restored_pid != expected_root_pid:
-                    self.cleanup(restored_pid)
-                    raise SnapshotRestoreError(
-                        "restored PID does not match the captured process tree"
-                    )
-                return restored_pid
-            except BaseException:
-                self._rollback_link_remaps(staged_remaps)
-                raise
+        (artifact / "release.json").unlink(missing_ok=True)
+        pidfile = artifact / "restored.pid"
+        pidfile.unlink(missing_ok=True)
+        self._reset_child_log(artifact)
+        staged_remaps = self._restore_link_remaps(artifact)
+        try:
+            self._criu(
+                "restore",
+                artifact,
+                [
+                    "--images-dir",
+                    str(artifact / "images"),
+                    "--log-file",
+                    "restore.log",
+                    "--shell-job",
+                    "--ext-unix-sk",
+                    "--tcp-established",
+                    "--link-remap",
+                    "--restore-detached",
+                    "--pidfile",
+                    str(pidfile),
+                ],
+            )
+        except BaseException as error:
+            self._abort_failed_restore(artifact, staged_remaps, error)
+        try:
+            restored_pid = self._read_restored_pid(pidfile)
+            if restored_pid != expected_root_pid:
+                raise SnapshotRestoreError(
+                    "restored PID does not match the captured process tree"
+                )
+            self._pin_restored_tree(
+                artifact, manifest.process_tree, manifest.cuda_holders
+            )
+        except BaseException as error:
+            self._abort_failed_restore(artifact, staged_remaps, error)
+        return restored_pid
 
     def release(self, artifact: Path, host: str | None, port: int) -> None:
         if not 1 <= port <= 65535:
@@ -997,28 +1155,9 @@ class LocalSnapshotTools:
                     f"snapshot restore address is already in use: {address}"
                 ) from error
 
-        path = artifact / "release.json"
-        temporary = artifact / "release.json.tmp"
-        temporary.unlink(missing_ok=True)
-        payload = json.dumps(
-            {"release": True, "host": host, "port": port},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        try:
-            descriptor = os.open(
-                temporary,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(payload)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
+        self._write_release_marker(
+            artifact, {"release": True, "host": host, "port": port}
+        )
 
     def _connect_host(self, host: str | None) -> str:
         if not host or host == "0.0.0.0":
@@ -1034,10 +1173,9 @@ class LocalSnapshotTools:
             try:
                 with socket.create_connection((connect_host, port), timeout=1):
                     return
-            except OSError:
-                try:
-                    os.kill(root_pid, 0)
-                except ProcessLookupError as error:
+            except OSError as error:
+                handles = self._restored_processes.get(root_pid)
+                if handles is None or self._pidfd_exited(handles[0][1]):
                     raise SnapshotRestoreError(
                         "restored process exited before binding HTTP"
                     ) from error
@@ -1090,28 +1228,47 @@ class LocalSnapshotTools:
         return oracle
 
     def cleanup(self, root_pid: int) -> None:
+        handles = self._restored_processes.get(root_pid)
+        if handles is None:
+            raise SnapshotRestoreError("no pinned restore transaction for cleanup")
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        if not callable(pidfd_send_signal):
+            raise SnapshotRestoreError("restored process cleanup is incomplete")
         try:
-            os.kill(root_pid, 0)
-            session_id = os.getsid(root_pid)
-            process_group_id = os.getpgid(root_pid)
-        except ProcessLookupError as error:
+            for _pid, pidfd in handles:
+                with suppress(ProcessLookupError):
+                    pidfd_send_signal(pidfd, signal.SIGTERM, None, 0)
+            time.sleep(min(0.5, self.timeout_s))
+            for _pid, pidfd in handles:
+                with suppress(ProcessLookupError):
+                    pidfd_send_signal(pidfd, signal.SIGKILL, None, 0)
+        except BaseException as error:
             raise SnapshotRestoreError(
-                "restored process cleanup could not be verified"
+                f"restored process cleanup is incomplete: {_error_detail(error)}"
             ) from error
-        if session_id != root_pid or process_group_id != root_pid:
-            raise SnapshotRestoreError(
-                "restored PID is not the live session and process-group root"
-            )
-        process_tree = set(self._tree_pids(root_pid))
-        with suppress(ProcessLookupError):
-            os.killpg(root_pid, signal.SIGTERM)
-            time.sleep(0.5)
-            os.killpg(root_pid, signal.SIGKILL)
-        still_present = set(self._cuda_pids()).intersection(process_tree)
-        if still_present:
-            raise SnapshotRestoreError(
-                f"CUDA processes survived cleanup: {sorted(still_present)}"
-            )
+
+        poller = select.poll()
+        for _pid, pidfd in handles:
+            poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        pending = {pidfd for _pid, pidfd in handles}
+        deadline = time.monotonic() + self.timeout_s
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SnapshotRestoreError("restored process cleanup is incomplete")
+            for pidfd, _event in poller.poll(max(1, int(remaining * 1000))):
+                pending.discard(pidfd)
+        for _pid, pidfd in handles:
+            os.close(pidfd)
+        self._restored_processes.pop(root_pid)
+
+    def complete_restore(self, root_pid: int) -> None:
+        handles = self._restored_processes.pop(root_pid, None)
+        if handles is None:
+            raise SnapshotRestoreError("no pinned restore transaction to complete")
+        for _pid, pidfd in handles:
+            with suppress(OSError):
+                os.close(pidfd)
 
     def abort_create(self, root_pid: int, _inventory: ProcessInventory | None) -> None:
         process = self._children.get(root_pid)

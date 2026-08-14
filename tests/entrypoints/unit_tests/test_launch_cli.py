@@ -12,9 +12,8 @@ import socket
 import stat
 import subprocess
 import sys
-import threading
 import urllib.request
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -787,7 +786,7 @@ def test_snapshot_create_cleanup_preserves_live_child_provenance(
     assert survivor_waits == [10]
 
 
-def test_snapshot_restore_rejects_identity_and_cleans_oracle_mismatch(tmp_path: Path):
+def test_snapshot_restore_rejects_identity_and_manages_pinned_lifecycle(tmp_path: Path):
     artifact = tmp_path / "snapshot"
     artifact.mkdir(mode=0o700)
     write_manifest_atomic(artifact, _manifest())
@@ -801,11 +800,28 @@ def test_snapshot_restore_rejects_identity_and_cleans_oracle_mismatch(tmp_path: 
         restore_snapshot(args, tools=identity_mismatch)
     identity_mismatch.restore.assert_not_called()
 
+    successful = _fake_snapshot_tools()
+    restore_snapshot(args, tools=successful)
+    successful.complete_restore.assert_called_once_with(100)
+    successful.cleanup.assert_not_called()
+
     oracle_mismatch = _fake_snapshot_tools()
     oracle_mismatch.request_oracle.return_value = _oracle(logprob=-0.5)
     with pytest.raises(SnapshotRestoreError, match="oracle mismatch"):
         restore_snapshot(args, tools=oracle_mismatch)
     oracle_mismatch.cleanup.assert_called_once()
+    oracle_mismatch.complete_restore.assert_not_called()
+
+    primary = RuntimeError("canary failed")
+    failed_cleanup = _fake_snapshot_tools()
+    failed_cleanup.request_oracle.side_effect = primary
+    failed_cleanup.cleanup.side_effect = RuntimeError("pidfd cleanup incomplete")
+    with pytest.raises(
+        SnapshotRestoreError,
+        match="canary failed.*pidfd cleanup incomplete",
+    ) as caught:
+        restore_snapshot(args, tools=failed_cleanup)
+    assert caught.value.__cause__ is primary
 
 
 @pytest.mark.parametrize(
@@ -853,178 +869,205 @@ def test_snapshot_manifest_rejects_invalid_runtime_state_before_restore(
             read_manifest(artifact)
 
 
-def test_snapshot_restore_pid_transaction_and_stale_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    artifact = tmp_path / "snapshot"
+def _local_restore_artifact(tmp_path: Path, name: str = "snapshot") -> Path:
+    artifact = tmp_path / name
     artifact.mkdir(mode=0o700)
     (artifact / "child.log").write_bytes(b"startup log")
     (artifact / "child.log.snapshot-size").write_text("11\n")
-    tools = LocalSnapshotTools()
-    tools.shm_dir = tmp_path / "shm"
-    tools.shm_dir.mkdir()
-    manifest = _manifest()
-    criu_calls: list[str] = []
-    monkeypatch.setattr(
-        tools, "_criu", lambda action, *_args: criu_calls.append(action)
-    )
-    with pytest.raises(SnapshotRestoreError, match="process tree is empty"):
-        tools.restore(artifact, dataclasses.replace(manifest, process_tree=()))
-    assert criu_calls == []
+    return artifact
 
+
+def _read_restored_pid(artifact: Path, command: list[str], **_kwargs: object):
+    return subprocess.CompletedProcess(
+        command, 0, (artifact / "restored.pid").read_text(), ""
+    )
+
+
+def _fake_restored_tree(
+    tools: LocalSnapshotTools,
+    monkeypatch: pytest.MonkeyPatch,
+    artifact: Path,
+    states: dict[int, tuple[int, int, int, int]],
+    state_reader: Any = None,
+) -> None:
+    command: tuple[str, ...] = (sys.executable, "-m", "vllm.snapshot.server")
+    command += ("--release-file", str(artifact / "release.json"))
+    monkeypatch.setattr(tools, "_process_state", state_reader or states.__getitem__)
+    monkeypatch.setattr(tools, "_process_states", lambda: dict(states))
+    monkeypatch.setattr(tools, "_process_command", lambda _pid: command)
+
+
+def _fake_pidfds(
+    monkeypatch: pytest.MonkeyPatch, *pids: int
+) -> tuple[list[tuple[int, signal.Signals]], dict[int, tuple[int, int]]]:
+    pipes = {pid: os.pipe() for pid in pids}
+    pid_by_fd = {read_fd: pid for pid, (read_fd, _write_fd) in pipes.items()}
+    signals: list[tuple[int, signal.Signals]] = []
+    monkeypatch.setattr(
+        snapshot_controller.os,
+        "pidfd_open",
+        lambda pid: pipes[pid][0],
+        raising=False,
+    )
+
+    def send(pidfd: int, signum: signal.Signals, _siginfo: None, _flags: int) -> None:
+        pid = pid_by_fd[pidfd]
+        signals.append((pid, signum))
+        if signum == signal.SIGKILL:
+            os.write(pipes[pid][1], b"x")
+
+    monkeypatch.setattr(
+        snapshot_controller.signal, "pidfd_send_signal", send, raising=False
+    )
+    return signals, pipes
+
+
+def _close_pipes(pipes: dict[int, tuple[int, int]]) -> None:
+    for pipe in pipes.values():
+        for descriptor in pipe:
+            with suppress(OSError):
+                os.close(descriptor)
+
+
+def test_snapshot_restore_failure_aborts_without_signaling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
     cleaned: list[int] = []
     monkeypatch.setattr(tools, "cleanup", cleaned.append)
-
-    def read_pid(command: list[str], **_kwargs: object):
-        pidfile = artifact / "restored.pid"
-        if not pidfile.exists():
-            raise RuntimeError("pidfile missing")
-        return subprocess.CompletedProcess(command, 0, pidfile.read_text(), "")
-
-    monkeypatch.setattr(tools, "_run", read_pid)
+    primary = RuntimeError("criu failed")
 
     def failed_restore(action: str, root: Path, _arguments: list[str]) -> None:
-        criu_calls.append(action)
+        assert action == "restore"
         (root / "restored.pid").write_text("222\n")
-        raise RuntimeError("criu failed")
+        raise primary
 
     monkeypatch.setattr(tools, "_criu", failed_restore)
-    with pytest.raises(RuntimeError, match="criu failed"):
-        tools.restore(artifact, manifest)
-    assert cleaned == [222]
+    with pytest.raises(RuntimeError, match="criu failed") as caught:
+        tools.restore(artifact, _manifest())
+    assert caught.value is primary
+    assert cleaned == []
+    assert json.loads((artifact / "release.json").read_text())["release"] is False
 
-    def failed_with_invalid_pid(
-        _action: str, root: Path, _arguments: list[str]
-    ) -> None:
-        (root / "restored.pid").write_text("invalid\n")
-        raise RuntimeError("criu failed")
 
-    monkeypatch.setattr(tools, "_criu", failed_with_invalid_pid)
-    with pytest.raises(RuntimeError, match="criu failed"):
-        tools.restore(artifact, manifest)
-    assert cleaned == [222]
-
-    def mismatched_restore(_action: str, root: Path, _arguments: list[str]) -> None:
-        (root / "restored.pid").write_text("333\n")
-
-    monkeypatch.setattr(tools, "_criu", mismatched_restore)
-    with pytest.raises(SnapshotRestoreError, match="does not match"):
-        tools.restore(artifact, manifest)
-    assert cleaned == [222, 333]
-
-    for invalid_pid in (None, " 222\n", "0\n", f"{2**31}\n", "222\nextra"):
-
-        def invalid_restore(
-            _action: str,
-            root: Path,
-            _arguments: list[str],
-            payload: str | None = invalid_pid,
-        ) -> None:
-            if payload is not None:
-                (root / "restored.pid").write_text(payload)
-
-        monkeypatch.setattr(tools, "_criu", invalid_restore)
-        with pytest.raises(SnapshotRestoreError, match="PID"):
-            tools.restore(artifact, manifest)
-        assert cleaned == [222, 333]
-
-    cleanup_tools = LocalSnapshotTools()
-    signals: list[tuple[int, signal.Signals]] = []
-    probes: list[tuple[int, int]] = []
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [(None, "missing"), ("invalid\n", "invalid"), ("333\n", "does not match")],
+)
+def test_snapshot_restore_rejects_unpinned_pidfiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: str | None,
+    message: str,
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
     monkeypatch.setattr(
-        snapshot_controller.os,
-        "kill",
-        lambda pid, signum: probes.append((pid, signum)),
+        tools, "_run", lambda command, **kwargs: _read_restored_pid(artifact, command)
     )
-    monkeypatch.setattr(snapshot_controller.os, "getsid", lambda pid: pid)
-    monkeypatch.setattr(snapshot_controller.os, "getpgid", lambda pid: pid)
-    monkeypatch.setattr(cleanup_tools, "_tree_pids", lambda root_pid: (root_pid, 334))
-    monkeypatch.setattr(cleanup_tools, "_cuda_pids", lambda: (999,))
-    monkeypatch.setattr(
-        snapshot_controller.os,
-        "killpg",
-        lambda pid, signum: signals.append((pid, signum)),
-    )
+    signaled: list[int] = []
+    monkeypatch.setattr(tools, "cleanup", signaled.append)
+
+    def restore(_action: str, root: Path, _arguments: list[str]) -> None:
+        if payload is not None:
+            (root / "restored.pid").write_text(payload)
+
+    monkeypatch.setattr(tools, "_criu", restore)
+    with pytest.raises(SnapshotRestoreError, match=message):
+        tools.restore(artifact, _manifest())
+    assert signaled == []
+    assert json.loads((artifact / "release.json").read_text())["release"] is False
+
+
+def test_snapshot_restore_pins_and_cleans_the_exact_process_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
+    states = {100: (1, 100, 100, 10), 101: (100, 101, 100, 11)}
+    monkeypatch.setattr(tools, "_read_restored_pid", lambda _path: 100)
+    _fake_restored_tree(tools, monkeypatch, artifact, states)
+    monkeypatch.setattr(tools, "_criu", lambda *_args: None)
+
+    signals, pipes = _fake_pidfds(monkeypatch, *states)
     monkeypatch.setattr(snapshot_controller.time, "sleep", lambda _seconds: None)
-    cleanup_tools.cleanup(333)
-    assert probes == [(333, 0)]
-    assert signals == [(333, signal.SIGTERM), (333, signal.SIGKILL)]
+    try:
+        assert tools.restore(artifact, _manifest()) == 100
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            port = available.getsockname()[1]
+        tools.release(artifact, "127.0.0.1", port)
+        tools.cleanup(100)
+        assert signals == [
+            (100, signal.SIGTERM),
+            (101, signal.SIGTERM),
+            (100, signal.SIGKILL),
+            (101, signal.SIGKILL),
+        ]
+        with pytest.raises(SnapshotRestoreError, match="no pinned restore"):
+            tools.cleanup(100)
+    finally:
+        _close_pipes(pipes)
 
-    signals.clear()
-    monkeypatch.setattr(cleanup_tools, "_cuda_pids", lambda: (334,))
-    with pytest.raises(SnapshotRestoreError, match="CUDA processes survived"):
-        cleanup_tools.cleanup(333)
-    assert probes == [(333, 0), (333, 0)]
-    assert signals == [(333, signal.SIGTERM), (333, signal.SIGKILL)]
 
-    signals.clear()
-    monkeypatch.setattr(snapshot_controller.os, "getpgid", lambda _pid: 444)
-    with pytest.raises(SnapshotRestoreError, match="process-group root"):
-        cleanup_tools.cleanup(333)
-    assert signals == []
+def test_snapshot_restore_never_targets_a_reused_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
+    original = (1, 100, 100, 10)
+    reused = (1, 100, 100, 20)
+    states = iter((original, reused))
+    monkeypatch.setattr(tools, "_read_restored_pid", lambda _path: 100)
+    _fake_restored_tree(
+        tools, monkeypatch, artifact, {100: original}, lambda _pid: next(states)
+    )
+    monkeypatch.setattr(tools, "_criu", lambda *_args: None)
+    signals, pipes = _fake_pidfds(monkeypatch, 100)
+    try:
+        with pytest.raises(SnapshotRestoreError, match="changed during verification"):
+            tools.restore(artifact, _manifest())
+        with pytest.raises(SnapshotRestoreError, match="no pinned restore"):
+            tools.cleanup(100)
+        assert signals == []
+    finally:
+        _close_pipes(pipes)
 
-    def missing_root(pid: int, signum: int) -> None:
-        probes.append((pid, signum))
-        raise ProcessLookupError
 
-    monkeypatch.setattr(snapshot_controller.os, "kill", missing_root)
-    with pytest.raises(SnapshotRestoreError, match="cleanup could not be verified"):
-        cleanup_tools.cleanup(333)
-    assert signals == []
+@pytest.mark.parametrize(
+    "parents",
+    [
+        {100: 1},
+        {100: 1, 101: 100, 102: 100},
+        {100: 1, 101: 100, 102: 1},
+    ],
+)
+def test_snapshot_restore_rejects_missing_or_unexpected_session_processes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parents: dict[int, int],
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
+    live_states = {pid: (parent, pid, 100, pid - 90) for pid, parent in parents.items()}
+    monkeypatch.setattr(tools, "_read_restored_pid", lambda _path: 100)
+    monkeypatch.setattr(tools, "_criu", lambda *_args: None)
+    _fake_restored_tree(tools, monkeypatch, artifact, live_states)
+    signals, pipes = _fake_pidfds(monkeypatch, *live_states)
+    try:
+        with pytest.raises(SnapshotRestoreError, match="restored session"):
+            tools.restore(artifact, _manifest())
+        assert signals == []
+    finally:
+        _close_pipes(pipes)
 
-    first_tools = LocalSnapshotTools()
-    second_tools = LocalSnapshotTools()
-    for restore_tools in (first_tools, second_tools):
-        restore_tools.shm_dir = tools.shm_dir
-        monkeypatch.setattr(restore_tools, "_run", read_pid)
-    pid_written = threading.Event()
-    second_lock_attempted = threading.Event()
-    release_first = threading.Event()
-    first_cleaned: list[int] = []
-    errors: list[str] = []
 
-    def first_restore(_action: str, root: Path, _arguments: list[str]) -> None:
-        (root / "restored.pid").write_text("222\n")
-        pid_written.set()
-        assert release_first.wait(timeout=2)
-        raise RuntimeError("first restore failed")
-
-    def second_restore(_action: str, _root: Path, _arguments: list[str]) -> None:
-        raise RuntimeError("second restore failed")
-
-    second_lock = second_tools._link_remap_lock
-
-    @contextmanager
-    def observed_second_lock():
-        second_lock_attempted.set()
-        with second_lock():
-            yield
-
-    monkeypatch.setattr(first_tools, "_criu", first_restore)
-    monkeypatch.setattr(first_tools, "cleanup", first_cleaned.append)
-    monkeypatch.setattr(second_tools, "_criu", second_restore)
-    monkeypatch.setattr(second_tools, "_link_remap_lock", observed_second_lock)
-
-    def run_restore(restore_tools: LocalSnapshotTools) -> None:
-        try:
-            restore_tools.restore(artifact, manifest)
-        except RuntimeError as error:
-            errors.append(str(error))
-
-    first_thread = threading.Thread(target=run_restore, args=(first_tools,))
-    second_thread = threading.Thread(target=run_restore, args=(second_tools,))
-    first_thread.start()
-    assert pid_written.wait(timeout=2)
-    second_thread.start()
-    assert second_lock_attempted.wait(timeout=2)
-    first_pidfile_survived = (artifact / "restored.pid").is_file()
-    release_first.set()
-    first_thread.join(timeout=2)
-    second_thread.join(timeout=2)
-    assert not first_thread.is_alive() and not second_thread.is_alive()
-    assert first_pidfile_survived
-    assert first_cleaned == [222]
-    assert sorted(errors) == ["first restore failed", "second restore failed"]
+def test_snapshot_release_replaces_a_stale_temporary_file(
+    tmp_path: Path,
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
 
     (artifact / "release.json.tmp").write_text("stale")
     with socket.socket() as available:
@@ -1051,74 +1094,7 @@ def test_snapshot_private_path_and_link_remap_security(
     with pytest.raises(SnapshotSecurityError, match="world-writable"):
         validate_artifact_root(unsafe / "snapshot", creating=True)
 
-    shared_shm = tmp_path / "shared-shm"
-    shared_shm.mkdir()
-    first_artifact = tmp_path / "first-dump"
-    second_artifact = tmp_path / "second-dump"
-    for dump_artifact in (first_artifact, second_artifact):
-        dump_artifact.mkdir(mode=0o700)
-        (dump_artifact / "child.log").write_bytes(b"startup log")
-    first_tools = LocalSnapshotTools()
-    second_tools = LocalSnapshotTools()
-    first_tools.shm_dir = shared_shm
-    second_tools.shm_dir = shared_shm
-    first_entered = threading.Event()
-    second_entered = threading.Event()
-    release_first = threading.Event()
-    release_second = threading.Event()
-    thread_errors: list[BaseException] = []
-
-    def first_criu(_action: str, _root: Path, _arguments: list[str]) -> None:
-        (shared_shm / "link_remap.1").write_bytes(b"first")
-        first_entered.set()
-        assert release_first.wait(timeout=2)
-
-    def second_criu(_action: str, _root: Path, _arguments: list[str]) -> None:
-        (shared_shm / "link_remap.2").write_bytes(b"second")
-        second_entered.set()
-        assert release_second.wait(timeout=2)
-
-    monkeypatch.setattr(first_tools, "_criu", first_criu)
-    monkeypatch.setattr(second_tools, "_criu", second_criu)
-
-    def run_dump(
-        dump_tools: LocalSnapshotTools, dump_artifact: Path, root_pid: int
-    ) -> None:
-        try:
-            dump_tools.dump(
-                dump_artifact, ProcessInventory(root_pid, (root_pid,), (root_pid,), ())
-            )
-        except BaseException as error:
-            thread_errors.append(error)
-
-    first_thread = threading.Thread(
-        target=run_dump, args=(first_tools, first_artifact, 100)
-    )
-    second_thread = threading.Thread(
-        target=run_dump, args=(second_tools, second_artifact, 200)
-    )
-    first_thread.start()
-    assert first_entered.wait(timeout=2)
-    second_thread.start()
-    interleaved = second_entered.wait(timeout=0.1)
-    release_first.set()
-    first_thread.join(timeout=2)
-    assert second_entered.wait(timeout=2)
-    release_second.set()
-    second_thread.join(timeout=2)
-    assert not first_thread.is_alive() and not second_thread.is_alive()
-    assert not interleaved
-    assert thread_errors == []
-    assert {path.name for path in (first_artifact / "link-remaps").iterdir()} == {
-        "link_remap.1"
-    }
-    assert {path.name for path in (second_artifact / "link-remaps").iterdir()} == {
-        "link_remap.2"
-    }
-
-    capture_artifact = tmp_path / "capture-fault"
-    capture_artifact.mkdir(mode=0o700)
-    (capture_artifact / "child.log").write_bytes(b"startup log")
+    capture_artifact = _local_restore_artifact(tmp_path, "capture-fault")
     capture_shm = tmp_path / "capture-shm"
     capture_shm.mkdir()
     capture_tools = LocalSnapshotTools()
@@ -1136,28 +1112,9 @@ def test_snapshot_private_path_and_link_remap_security(
     monkeypatch.setattr(capture_tools, "_capture_link_remaps", fail_mid_capture)
     with pytest.raises(RuntimeError, match="capture failed"):
         capture_tools.dump(capture_artifact, ProcessInventory(250, (250,), (250,), ()))
-    assert capture_tools._link_remap_names() == set()
+    assert not any(capture_shm.iterdir())
 
-    unsafe_lock_shm = tmp_path / "unsafe-lock-shm"
-    unsafe_lock_shm.mkdir()
-    lock_path = unsafe_lock_shm / f".vllm-snapshot-link-remap-{os.getuid()}.lock"
-    lock_path.write_text("unsafe")
-    lock_path.chmod(0o644)
-    unsafe_lock_artifact = tmp_path / "unsafe-lock-artifact"
-    unsafe_lock_artifact.mkdir(mode=0o700)
-    (unsafe_lock_artifact / "child.log").write_bytes(b"startup log")
-    unsafe_lock_tools = LocalSnapshotTools()
-    unsafe_lock_tools.shm_dir = unsafe_lock_shm
-    monkeypatch.setattr(unsafe_lock_tools, "_criu", lambda *_args: None)
-    with pytest.raises(SnapshotSecurityError, match="link-remap lock"):
-        unsafe_lock_tools.dump(
-            unsafe_lock_artifact, ProcessInventory(300, (300,), (300,), ())
-        )
-
-    rollback_artifact = tmp_path / "rollback-snapshot"
-    rollback_artifact.mkdir(mode=0o700)
-    (rollback_artifact / "child.log").write_bytes(b"startup log")
-    (rollback_artifact / "child.log.snapshot-size").write_text("11\n")
+    rollback_artifact = _local_restore_artifact(tmp_path, "rollback-snapshot")
     rollback_saved = rollback_artifact / "link-remaps"
     rollback_saved.mkdir()
     (rollback_saved / "link_remap.270").write_bytes(b"preexisting")
@@ -1168,20 +1125,10 @@ def test_snapshot_private_path_and_link_remap_security(
     (rollback_shm / "link_remap.270").write_bytes(b"preexisting")
     rollback_tools = LocalSnapshotTools()
     rollback_tools.shm_dir = rollback_shm
-    rollback_cleaned: list[int] = []
-    monkeypatch.setattr(rollback_tools, "cleanup", rollback_cleaned.append)
-    monkeypatch.setattr(
-        rollback_tools,
-        "_run",
-        lambda command, **_kwargs: subprocess.CompletedProcess(
-            command, 0, (rollback_artifact / "restored.pid").read_text(), ""
-        ),
-    )
 
     def failed_rollback_restore(
-        _action: str, root: Path, _arguments: list[str]
+        _action: str, _root: Path, _arguments: list[str]
     ) -> None:
-        (root / "restored.pid").write_text("222\n")
         (rollback_shm / "link_remap.271").unlink()
         (rollback_shm / "link_remap.271").write_bytes(b"replacement")
         raise RuntimeError("restore failed")
@@ -1189,43 +1136,29 @@ def test_snapshot_private_path_and_link_remap_security(
     monkeypatch.setattr(rollback_tools, "_criu", failed_rollback_restore)
     with pytest.raises(RuntimeError, match="restore failed"):
         rollback_tools.restore(rollback_artifact, _manifest())
-    assert rollback_cleaned == [222]
     assert (rollback_shm / "link_remap.270").read_bytes() == b"preexisting"
     assert (rollback_shm / "link_remap.271").read_bytes() == b"replacement"
     assert not (rollback_shm / "link_remap.272").exists()
 
-    artifact = tmp_path / "snapshot"
-    artifact.mkdir(mode=0o700)
-    (artifact / "child.log").write_bytes(b"startup log")
-    (artifact / "child.log.snapshot-size").write_text("11\n")
+    artifact = _local_restore_artifact(tmp_path)
     saved_remaps = artifact / "link-remaps"
     saved_remaps.mkdir()
     (saved_remaps / "link_remap.270").write_bytes(b"semaphore state")
     shm_dir = tmp_path / "shm"
     shm_dir.mkdir()
     target = shm_dir / "link_remap.270"
-    target.write_bytes(b"semaphore state")
     replacement = tmp_path / "replacement"
     replacement.write_bytes(b"semaphore state")
-
+    target.symlink_to(replacement)
     tools = LocalSnapshotTools()
     tools.shm_dir = shm_dir
-    original_open = os.open
-    target_open_count = 0
-
-    def swap_before_existing_open(path, flags, *args, **kwargs):
-        nonlocal target_open_count
-        if Path(path) == target:
-            target_open_count += 1
-            if target_open_count == 2:
-                target.unlink()
-                target.symlink_to(replacement)
-        return original_open(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(snapshot_controller.os, "open", swap_before_existing_open)
+    criu_calls: list[str] = []
+    monkeypatch.setattr(
+        tools, "_criu", lambda action, *_args: criu_calls.append(action)
+    )
     with pytest.raises(SnapshotRestoreError, match="conflicting CRIU link remap"):
         tools.restore(artifact, _manifest())
-    assert target_open_count == 2
+    assert criu_calls == []
 
 
 @pytest.mark.parametrize(

@@ -135,7 +135,9 @@ against the snapshot canary. The command returns only after that check passes.
 The restored API server continues to run as a detached process.
 
 The same artifact may be restored again after the previous restored process
-tree has stopped. Concurrent restores of one artifact are not supported.
+tree has stopped. Only one initialized-snapshot create or restore operation may
+use a shared `/dev/shm` mount at a time; do not overlap an external CRIU
+workflow that owns, creates, or consumes `link_remap.*` entries there.
 
 ## Tradeoffs and limitations
 

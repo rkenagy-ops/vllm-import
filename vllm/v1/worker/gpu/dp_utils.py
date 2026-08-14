@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.distributed as dist
 
@@ -11,6 +13,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 
 
 def sync_cudagraph_and_dp_padding(
@@ -23,6 +28,7 @@ def sync_cudagraph_and_dp_padding(
     dp_rank: int,
     max_query_len: int | None = None,
     num_active_loras: int = 0,
+    ubatch_runner: UBatchRunner | None = None,
 ) -> tuple[BatchExecutionDescriptor, torch.Tensor | None]:
     """
     Coordinates the batch descriptor and DP padding across all ranks.
@@ -48,6 +54,27 @@ def sync_cudagraph_and_dp_padding(
             cg_mode=CUDAGraphMode.NONE, num_tokens=0, num_reqs=0
         )
         return synced_desc, None
+
+    if ubatch_runner is not None and all(
+        ubatch_runner.wants_ubatch(int(num_tokens), int(uniform_token_count) or None)
+        for num_tokens, uniform_token_count in zip(
+            num_tokens_across_dp, uniform_token_counts_across_dp
+        )
+    ):
+        # Microbatching is all-or-nothing: every rank has to split, because the
+        # expert all-to-all is collective, and every rank has to run the same
+        # number of tokens so each can assume the others' microbatches are the
+        # same size. A rank with too few tokens to fill every microbatch pads
+        # into them and does no work there, the same way a dummy run does.
+        # Microbatched steps run eager for now; no CUDA graphs are captured for
+        # them yet, so there is nothing to dispatch to.
+        ubatch_num_tokens = int(num_tokens_across_dp.max().item())
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=ubatch_num_tokens,
+            num_reqs=num_reqs,
+            num_ubatches=ubatch_runner.num_ubatches,
+        ), torch.full_like(num_tokens_across_dp, ubatch_num_tokens)
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min().item()))
 
@@ -105,6 +132,7 @@ def dispatch_cg_and_sync_dp(
     max_query_len: int | None = None,
     need_eager: bool = False,
     num_active_loras: int = 0,
+    ubatch_runner: UBatchRunner | None = None,
 ) -> tuple[BatchExecutionDescriptor, torch.Tensor | None]:
     if need_eager:
         batch_desc = BatchExecutionDescriptor(
@@ -127,6 +155,8 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
+        # Microbatching needs the DP handshake to agree on it, so it is only
+        # available with more than one DP rank (as in the V1 runner).
         return batch_desc, None
 
     return sync_cudagraph_and_dp_padding(
@@ -139,4 +169,5 @@ def dispatch_cg_and_sync_dp(
         dp_rank,
         max_query_len=max_query_len,
         num_active_loras=num_active_loras,
+        ubatch_runner=ubatch_runner,
     )

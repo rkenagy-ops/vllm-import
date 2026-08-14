@@ -888,8 +888,10 @@ class ParallelConfig:
                     f"data_parallel_rank ({self.data_parallel_rank})"
                     f" must be in the range [0, {self.data_parallel_size})"
                 )
-        else:
+        elif self.data_parallel_backend != "ray":
             # Otherwise fall back to env vars (e.g. for offline SPMD case).
+            # For ray, EngineArgs already derived the DP master address from
+            # the Ray node, so the env fallback must not override it.
             self.data_parallel_size = envs.VLLM_DP_SIZE
             self.data_parallel_rank = envs.VLLM_DP_RANK
             self.data_parallel_rank_local = envs.VLLM_DP_RANK_LOCAL

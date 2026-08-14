@@ -595,11 +595,21 @@ class LocalSnapshotTools:
                 os.close(source_fd)
             source.unlink()
 
-    def _restore_link_remaps(self, artifact: Path) -> set[str]:
+    def _rollback_link_remaps(self, created: dict[str, tuple[int, int]]) -> None:
+        for name, identity in created.items():
+            target = self.shm_dir / name
+            try:
+                metadata = target.lstat()
+            except FileNotFoundError:
+                continue
+            if (metadata.st_dev, metadata.st_ino) == identity:
+                target.unlink()
+
+    def _restore_link_remaps(self, artifact: Path) -> dict[str, tuple[int, int]]:
         source_dir = artifact / "link-remaps"
         if not source_dir.exists():
-            return set()
-        created: set[str] = set()
+            return {}
+        created: dict[str, tuple[int, int]] = {}
         try:
             for source in sorted(source_dir.iterdir()):
                 if (
@@ -640,14 +650,14 @@ class LocalSnapshotTools:
                                 f"conflicting CRIU link remap exists: {target}"
                             ) from error
                     continue
-                created.add(source.name)
+                metadata = os.fstat(descriptor)
+                created[source.name] = (metadata.st_dev, metadata.st_ino)
                 with os.fdopen(descriptor, "wb") as output:
                     output.write(payload)
                     output.flush()
                     os.fsync(output.fileno())
         except BaseException:
-            for name in created:
-                (self.shm_dir / name).unlink(missing_ok=True)
+            self._rollback_link_remaps(created)
             raise
         return created
 
@@ -700,14 +710,14 @@ class LocalSnapshotTools:
                         "--link-remap",
                     ],
                 )
+                self._capture_link_remaps(
+                    workdir,
+                    self._link_remap_names() - remaps_before,
+                )
             except BaseException:
                 for name in self._link_remap_names() - remaps_before:
                     (self.shm_dir / name).unlink(missing_ok=True)
                 raise
-            self._capture_link_remaps(
-                workdir,
-                self._link_remap_names() - remaps_before,
-            )
         self._record_child_log_size(workdir)
 
     def verify_dead(self, inventory: ProcessInventory) -> None:
@@ -928,13 +938,12 @@ class LocalSnapshotTools:
         if not manifest.process_tree:
             raise SnapshotRestoreError("captured process tree is empty")
         expected_root_pid = manifest.process_tree[0]
-        release = artifact / "release.json"
-        release.unlink(missing_ok=True)
-        pidfile = artifact / "restored.pid"
-        pidfile.unlink(missing_ok=True)
-        self._reset_child_log(artifact)
         with self._link_remap_lock():
-            staged_remaps: set[str] = set()
+            (artifact / "release.json").unlink(missing_ok=True)
+            pidfile = artifact / "restored.pid"
+            pidfile.unlink(missing_ok=True)
+            self._reset_child_log(artifact)
+            staged_remaps: dict[str, tuple[int, int]] = {}
             try:
                 staged_remaps = self._restore_link_remaps(artifact)
                 try:
@@ -971,8 +980,7 @@ class LocalSnapshotTools:
                     )
                 return restored_pid
             except BaseException:
-                for name in staged_remaps:
-                    (self.shm_dir / name).unlink(missing_ok=True)
+                self._rollback_link_remaps(staged_remaps)
                 raise
 
     def release(self, artifact: Path, host: str | None, port: int) -> None:
@@ -1086,8 +1094,10 @@ class LocalSnapshotTools:
             os.kill(root_pid, 0)
             session_id = os.getsid(root_pid)
             process_group_id = os.getpgid(root_pid)
-        except ProcessLookupError:
-            return
+        except ProcessLookupError as error:
+            raise SnapshotRestoreError(
+                "restored process cleanup could not be verified"
+            ) from error
         if session_id != root_pid or process_group_id != root_pid:
             raise SnapshotRestoreError(
                 "restored PID is not the live session and process-group root"

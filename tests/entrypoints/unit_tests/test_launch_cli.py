@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import urllib.request
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -963,6 +963,69 @@ def test_snapshot_restore_pid_transaction_and_stale_release(
         cleanup_tools.cleanup(333)
     assert signals == []
 
+    def missing_root(pid: int, signum: int) -> None:
+        probes.append((pid, signum))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(snapshot_controller.os, "kill", missing_root)
+    with pytest.raises(SnapshotRestoreError, match="cleanup could not be verified"):
+        cleanup_tools.cleanup(333)
+    assert signals == []
+
+    first_tools = LocalSnapshotTools()
+    second_tools = LocalSnapshotTools()
+    for restore_tools in (first_tools, second_tools):
+        restore_tools.shm_dir = tools.shm_dir
+        monkeypatch.setattr(restore_tools, "_run", read_pid)
+    pid_written = threading.Event()
+    second_lock_attempted = threading.Event()
+    release_first = threading.Event()
+    first_cleaned: list[int] = []
+    errors: list[str] = []
+
+    def first_restore(_action: str, root: Path, _arguments: list[str]) -> None:
+        (root / "restored.pid").write_text("222\n")
+        pid_written.set()
+        assert release_first.wait(timeout=2)
+        raise RuntimeError("first restore failed")
+
+    def second_restore(_action: str, _root: Path, _arguments: list[str]) -> None:
+        raise RuntimeError("second restore failed")
+
+    second_lock = second_tools._link_remap_lock
+
+    @contextmanager
+    def observed_second_lock():
+        second_lock_attempted.set()
+        with second_lock():
+            yield
+
+    monkeypatch.setattr(first_tools, "_criu", first_restore)
+    monkeypatch.setattr(first_tools, "cleanup", first_cleaned.append)
+    monkeypatch.setattr(second_tools, "_criu", second_restore)
+    monkeypatch.setattr(second_tools, "_link_remap_lock", observed_second_lock)
+
+    def run_restore(restore_tools: LocalSnapshotTools) -> None:
+        try:
+            restore_tools.restore(artifact, manifest)
+        except RuntimeError as error:
+            errors.append(str(error))
+
+    first_thread = threading.Thread(target=run_restore, args=(first_tools,))
+    second_thread = threading.Thread(target=run_restore, args=(second_tools,))
+    first_thread.start()
+    assert pid_written.wait(timeout=2)
+    second_thread.start()
+    assert second_lock_attempted.wait(timeout=2)
+    first_pidfile_survived = (artifact / "restored.pid").is_file()
+    release_first.set()
+    first_thread.join(timeout=2)
+    second_thread.join(timeout=2)
+    assert not first_thread.is_alive() and not second_thread.is_alive()
+    assert first_pidfile_survived
+    assert first_cleaned == [222]
+    assert sorted(errors) == ["first restore failed", "second restore failed"]
+
     (artifact / "release.json.tmp").write_text("stale")
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
@@ -1053,6 +1116,28 @@ def test_snapshot_private_path_and_link_remap_security(
         "link_remap.2"
     }
 
+    capture_artifact = tmp_path / "capture-fault"
+    capture_artifact.mkdir(mode=0o700)
+    (capture_artifact / "child.log").write_bytes(b"startup log")
+    capture_shm = tmp_path / "capture-shm"
+    capture_shm.mkdir()
+    capture_tools = LocalSnapshotTools()
+    capture_tools.shm_dir = capture_shm
+
+    def create_capture_remaps(*_args: object) -> None:
+        for name in ("link_remap.1", "link_remap.2"):
+            (capture_shm / name).write_bytes(name.encode())
+
+    def fail_mid_capture(_artifact: Path, names: set[str]) -> None:
+        (capture_shm / min(names)).unlink()
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(capture_tools, "_criu", create_capture_remaps)
+    monkeypatch.setattr(capture_tools, "_capture_link_remaps", fail_mid_capture)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        capture_tools.dump(capture_artifact, ProcessInventory(250, (250,), (250,), ()))
+    assert capture_tools._link_remap_names() == set()
+
     unsafe_lock_shm = tmp_path / "unsafe-lock-shm"
     unsafe_lock_shm.mkdir()
     lock_path = unsafe_lock_shm / f".vllm-snapshot-link-remap-{os.getuid()}.lock"
@@ -1077,6 +1162,7 @@ def test_snapshot_private_path_and_link_remap_security(
     rollback_saved.mkdir()
     (rollback_saved / "link_remap.270").write_bytes(b"preexisting")
     (rollback_saved / "link_remap.271").write_bytes(b"new")
+    (rollback_saved / "link_remap.272").write_bytes(b"new")
     rollback_shm = tmp_path / "rollback-shm"
     rollback_shm.mkdir()
     (rollback_shm / "link_remap.270").write_bytes(b"preexisting")
@@ -1096,6 +1182,8 @@ def test_snapshot_private_path_and_link_remap_security(
         _action: str, root: Path, _arguments: list[str]
     ) -> None:
         (root / "restored.pid").write_text("222\n")
+        (rollback_shm / "link_remap.271").unlink()
+        (rollback_shm / "link_remap.271").write_bytes(b"replacement")
         raise RuntimeError("restore failed")
 
     monkeypatch.setattr(rollback_tools, "_criu", failed_rollback_restore)
@@ -1103,7 +1191,8 @@ def test_snapshot_private_path_and_link_remap_security(
         rollback_tools.restore(rollback_artifact, _manifest())
     assert rollback_cleaned == [222]
     assert (rollback_shm / "link_remap.270").read_bytes() == b"preexisting"
-    assert not (rollback_shm / "link_remap.271").exists()
+    assert (rollback_shm / "link_remap.271").read_bytes() == b"replacement"
+    assert not (rollback_shm / "link_remap.272").exists()
 
     artifact = tmp_path / "snapshot"
     artifact.mkdir(mode=0o700)

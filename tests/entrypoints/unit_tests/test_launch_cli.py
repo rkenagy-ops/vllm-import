@@ -242,24 +242,29 @@ def test_snapshot_actions_preserve_the_complete_vllm_environment(
     monkeypatch.setattr(
         snapshot_cli, "run_create", lambda _args: calls.append("create")
     )
+    monkeypatch.setattr(
+        snapshot_cli, "run_restore_cli", lambda _argv: calls.append("restore")
+    )
     monkeypatch.setenv("VLLM_USER_SETTING", "configured")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     before = {
         name: value for name, value in os.environ.items() if name.startswith("VLLM_")
     }
 
-    argv = [
-        "snapshot",
-        "create",
-        "Qwen/Qwen3-0.6B",
-        "--snapshot-dir=/tmp/vllm-snapshot",
-    ]
-    cli_main.main(argv)
+    cli_main.main(
+        [
+            "snapshot",
+            "create",
+            "Qwen/Qwen3-0.6B",
+            "--snapshot-dir=/tmp/vllm-snapshot",
+        ]
+    )
+    cli_main.main(["snapshot", "restore", "/tmp/vllm-snapshot"])
 
     after = {
         name: value for name, value in os.environ.items() if name.startswith("VLLM_")
     }
-    assert calls == ["create"]
+    assert calls == ["create", "restore"]
     assert after == before
 
 

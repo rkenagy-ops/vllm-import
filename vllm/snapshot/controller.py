@@ -10,7 +10,6 @@ import importlib.util
 import json
 import os
 import platform
-import re
 import select
 import shutil
 import signal
@@ -25,6 +24,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn, Protocol
+
+import regex as re
 
 from vllm.snapshot.manifest import (
     SnapshotCompatibilityError,

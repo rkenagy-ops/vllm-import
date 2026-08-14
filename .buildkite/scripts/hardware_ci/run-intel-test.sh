@@ -22,6 +22,13 @@ fi
 export PYTHONPATH=".."
 export VLLM_DISABLE_COMPILE_CACHE=1
 
+# Shard tests across the jobs created by a step's `parallelism` setting.
+if [[ "${BUILDKITE_PARALLEL_JOB_COUNT:-1}" -gt 1 ]] &&
+  [[ " ${PYTEST_ADDOPTS:-} " != *" --num-shards="* ]]; then
+  PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--num-shards=${BUILDKITE_PARALLEL_JOB_COUNT} --shard-id=${BUILDKITE_PARALLEL_JOB:-0}"
+fi
+export PYTEST_ADDOPTS
+
 ###############################################################################
 # Helper Functions
 ###############################################################################
@@ -369,6 +376,7 @@ export HF_TOKEN ZE_AFFINITY_MASK VLLM_DISABLE_COMPILE_CACHE
     -e VLLM_DISABLE_COMPILE_CACHE \
     -e BUILDKITE_PARALLEL_JOB \
     -e BUILDKITE_PARALLEL_JOB_COUNT \
+    -e PYTEST_ADDOPTS \
     -e CMDS \
     --name "${container_name}" \
     "${IMAGE}" \

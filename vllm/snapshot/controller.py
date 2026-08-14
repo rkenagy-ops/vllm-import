@@ -960,7 +960,12 @@ class LocalSnapshotTools:
     def _pidfd_exited(self, pidfd: int) -> bool:
         poller = select.poll()
         poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
-        return bool(poller.poll(0))
+        return any(self._pidfd_event_is_exit(event) for _fd, event in poller.poll(0))
+
+    def _pidfd_event_is_exit(self, event: int) -> bool:
+        if event & (select.POLLERR | select.POLLNVAL):
+            raise SnapshotRestoreError("restored process pidfd poll failed")
+        return bool(event & (select.POLLIN | select.POLLHUP))
 
     def _pin_restored_tree(
         self,
@@ -981,6 +986,14 @@ class LocalSnapshotTools:
             raise SnapshotRestoreError("restored PID already has a pinned transaction")
         handles: list[tuple[int, int]] = []
         try:
+            for pid in process_tree:
+                handles.append((pid, self._pidfd_open(pid)))
+            handles_by_pid = dict(handles)
+            if any(self._pidfd_exited(pidfd) for _pid, pidfd in handles):
+                raise SnapshotRestoreError(
+                    "restored process exited during verification"
+                )
+
             root_state = self._process_state(root_pid)
             if root_state[1:3] != (root_pid, root_pid):
                 raise SnapshotRestoreError(
@@ -998,12 +1011,9 @@ class LocalSnapshotTools:
                 raise SnapshotRestoreError(
                     "restored root command does not match the snapshot barrier"
                 )
-
-            root_pidfd = self._pidfd_open(root_pid)
-            handles.append((root_pid, root_pidfd))
             if self._process_state(root_pid) != root_state:
                 raise SnapshotRestoreError("restored PID changed during verification")
-            if self._pidfd_exited(root_pidfd):
+            if self._pidfd_exited(handles[0][1]):
                 raise SnapshotRestoreError("restored root exited during verification")
 
             first_states = self._process_states()
@@ -1022,8 +1032,7 @@ class LocalSnapshotTools:
                 raise SnapshotRestoreError("restored PID changed during verification")
             for pid in process_tree[1:]:
                 state = first_states[pid]
-                pidfd = self._pidfd_open(pid)
-                handles.append((pid, pidfd))
+                pidfd = handles_by_pid[pid]
                 if self._process_state(pid) != state or self._pidfd_exited(pidfd):
                     raise SnapshotRestoreError(
                         "restored process tree changed during verification"
@@ -1039,15 +1048,18 @@ class LocalSnapshotTools:
                 raise SnapshotRestoreError(
                     "restored process tree changed during verification"
                 )
-        except SnapshotRestoreError:
+            if any(self._pidfd_exited(pidfd) for _pid, pidfd in handles):
+                raise SnapshotRestoreError(
+                    "restored process exited during verification"
+                )
+        except BaseException as error:
             for _pid, pidfd in handles:
                 with suppress(OSError):
                     os.close(pidfd)
-            raise
-        except (OSError, ValueError) as error:
-            for _pid, pidfd in handles:
-                with suppress(OSError):
-                    os.close(pidfd)
+            if isinstance(error, SnapshotRestoreError):
+                raise
+            if not isinstance(error, Exception):
+                raise
             raise SnapshotRestoreError(
                 "restored process tree could not be pinned"
             ) from error
@@ -1256,11 +1268,16 @@ class LocalSnapshotTools:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SnapshotRestoreError("restored process cleanup is incomplete")
-            for pidfd, _event in poller.poll(max(1, int(remaining * 1000))):
+            for pidfd, event in poller.poll(max(1, int(remaining * 1000))):
+                if not self._pidfd_event_is_exit(event):
+                    continue
                 pending.discard(pidfd)
-        for _pid, pidfd in handles:
-            os.close(pidfd)
+                with suppress(KeyError, OSError):
+                    poller.unregister(pidfd)
         self._restored_processes.pop(root_pid)
+        for _pid, pidfd in handles:
+            with suppress(OSError):
+                os.close(pidfd)
 
     def complete_restore(self, root_pid: int) -> None:
         handles = self._restored_processes.pop(root_pid, None)

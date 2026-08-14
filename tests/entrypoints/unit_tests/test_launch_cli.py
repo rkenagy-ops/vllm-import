@@ -7,6 +7,7 @@ import dataclasses
 import io
 import json
 import os
+import select
 import signal
 import socket
 import stat
@@ -998,7 +999,19 @@ def test_snapshot_restore_pins_and_cleans_the_exact_process_tree(
             available.bind(("127.0.0.1", 0))
             port = available.getsockname()[1]
         tools.release(artifact, "127.0.0.1", port)
-        tools.cleanup(100)
+        close_calls: list[int] = []
+        real_close = os.close
+
+        def flaky_close(descriptor: int) -> None:
+            close_calls.append(descriptor)
+            if len(close_calls) == 2:
+                raise OSError("close failed")
+            real_close(descriptor)
+
+        with monkeypatch.context() as cleanup_patch:
+            cleanup_patch.setattr(snapshot_controller.os, "close", flaky_close)
+            tools.cleanup(100)
+        assert len(close_calls) == 2
         assert signals == [
             (100, signal.SIGTERM),
             (101, signal.SIGTERM),
@@ -1011,6 +1024,76 @@ def test_snapshot_restore_pins_and_cleans_the_exact_process_tree(
         _close_pipes(pipes)
 
 
+def test_snapshot_restore_rejects_pidfd_poll_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
+    states = {100: (1, 100, 100, 10), 101: (100, 101, 100, 11)}
+    monkeypatch.setattr(tools, "_read_restored_pid", lambda _path: 100)
+    monkeypatch.setattr(tools, "_criu", lambda *_args: None)
+    _fake_restored_tree(tools, monkeypatch, artifact, states)
+    _signals, pipes = _fake_pidfds(monkeypatch, *states)
+    try:
+        tools.restore(artifact, _manifest())
+
+        class ErrorPoll:
+            def __init__(self) -> None:
+                self.descriptors: list[int] = []
+
+            def register(self, descriptor: int, _events: int) -> None:
+                self.descriptors.append(descriptor)
+
+            def poll(self, _timeout: int) -> list[tuple[int, int]]:
+                return [(descriptor, select.POLLERR) for descriptor in self.descriptors]
+
+        monkeypatch.setattr(snapshot_controller.select, "poll", ErrorPoll)
+        with pytest.raises(SnapshotRestoreError, match="poll failed"):
+            tools.cleanup(100)
+        assert 100 in tools._restored_processes
+    finally:
+        _close_pipes(pipes)
+
+
+def test_snapshot_restore_closes_partial_pin_on_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = _local_restore_artifact(tmp_path)
+    tools = LocalSnapshotTools()
+    states = {100: (1, 100, 100, 10), 101: (100, 101, 100, 11)}
+    monkeypatch.setattr(tools, "_read_restored_pid", lambda _path: 100)
+    monkeypatch.setattr(tools, "_criu", lambda *_args: None)
+    state_reads: list[int] = []
+
+    def read_state(pid: int) -> tuple[int, int, int, int]:
+        state_reads.append(pid)
+        return states[pid]
+
+    _fake_restored_tree(tools, monkeypatch, artifact, states, read_state)
+    read_fd, write_fd = os.pipe()
+
+    def interrupt_after_root(pid: int) -> int:
+        if pid == 100:
+            return read_fd
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        snapshot_controller.os, "pidfd_open", interrupt_after_root, raising=False
+    )
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            tools.restore(artifact, _manifest())
+        assert state_reads == []
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+        with pytest.raises(SnapshotRestoreError, match="no pinned restore"):
+            tools.cleanup(100)
+    finally:
+        for descriptor in (read_fd, write_fd):
+            with suppress(OSError):
+                os.close(descriptor)
+
+
 def test_snapshot_restore_never_targets_a_reused_pid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1018,13 +1101,16 @@ def test_snapshot_restore_never_targets_a_reused_pid(
     tools = LocalSnapshotTools()
     original = (1, 100, 100, 10)
     reused = (1, 100, 100, 20)
-    states = iter((original, reused))
+    root_states = iter((original, reused))
+    live_states = {100: original, 101: (100, 101, 100, 11)}
+
+    def read_state(pid: int) -> tuple[int, int, int, int]:
+        return next(root_states) if pid == 100 else live_states[pid]
+
     monkeypatch.setattr(tools, "_read_restored_pid", lambda _path: 100)
-    _fake_restored_tree(
-        tools, monkeypatch, artifact, {100: original}, lambda _pid: next(states)
-    )
+    _fake_restored_tree(tools, monkeypatch, artifact, live_states, read_state)
     monkeypatch.setattr(tools, "_criu", lambda *_args: None)
-    signals, pipes = _fake_pidfds(monkeypatch, 100)
+    signals, pipes = _fake_pidfds(monkeypatch, *live_states)
     try:
         with pytest.raises(SnapshotRestoreError, match="changed during verification"):
             tools.restore(artifact, _manifest())
@@ -1036,17 +1122,18 @@ def test_snapshot_restore_never_targets_a_reused_pid(
 
 
 @pytest.mark.parametrize(
-    "parents",
+    ("parents", "message"),
     [
-        {100: 1},
-        {100: 1, 101: 100, 102: 100},
-        {100: 1, 101: 100, 102: 1},
+        ({100: 1}, "could not be pinned"),
+        ({100: 1, 101: 100, 102: 100}, "restored session"),
+        ({100: 1, 101: 100, 102: 1}, "restored session"),
     ],
 )
 def test_snapshot_restore_rejects_missing_or_unexpected_session_processes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     parents: dict[int, int],
+    message: str,
 ):
     artifact = _local_restore_artifact(tmp_path)
     tools = LocalSnapshotTools()
@@ -1056,7 +1143,7 @@ def test_snapshot_restore_rejects_missing_or_unexpected_session_processes(
     _fake_restored_tree(tools, monkeypatch, artifact, live_states)
     signals, pipes = _fake_pidfds(monkeypatch, *live_states)
     try:
-        with pytest.raises(SnapshotRestoreError, match="restored session"):
+        with pytest.raises(SnapshotRestoreError, match=message):
             tools.restore(artifact, _manifest())
         assert signals == []
     finally:

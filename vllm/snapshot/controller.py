@@ -56,6 +56,7 @@ class ProcessInventory:
     root_pid: int
     process_tree: tuple[int, ...]
     cuda_holders: tuple[int, ...]
+    gpu_uuid: str
     sockets: tuple[SocketIdentity, ...]
 
 
@@ -505,12 +506,39 @@ class LocalSnapshotTools:
         sockets = _validate_tcp_connections(
             self._tcp_records(), self._socket_inodes(process_tree)
         )
+        gpu_uuid = self._gpu_uuid_for_pids(cuda_holders)
         return ProcessInventory(
             root_pid=root_pid,
             process_tree=process_tree,
             cuda_holders=cuda_holders,
+            gpu_uuid=gpu_uuid,
             sockets=sockets,
         )
+
+    def _gpu_uuid_for_pids(self, pids: tuple[int, ...]) -> str:
+        output = self._run(
+            [
+                self.nvidia_smi,
+                "--query-compute-apps=pid,gpu_uuid",
+                "--format=csv,noheader,nounits",
+            ]
+        ).stdout
+        wanted = set(pids)
+        matches: set[str] = set()
+        try:
+            for line in output.splitlines():
+                pid, gpu_uuid = (item.strip() for item in line.split(",", 1))
+                if int(pid) in wanted:
+                    matches.add(gpu_uuid)
+        except (TypeError, ValueError) as error:
+            raise SnapshotCreateError(
+                "could not identify the GPU used by the snapshot process tree"
+            ) from error
+        if len(matches) != 1:
+            raise SnapshotCreateError(
+                "snapshot process tree must use exactly one identifiable GPU"
+            )
+        return matches.pop()
 
     def _criu(
         self,
@@ -700,6 +728,7 @@ class LocalSnapshotTools:
                     "--ext-unix-sk",
                     "--tcp-established",
                     "--link-remap",
+                    "--file-locks",
                 ],
             )
             self._capture_link_remaps(
@@ -813,13 +842,13 @@ class LocalSnapshotTools:
                 break
         return torch_version, cuda_runtime
 
-    def _gpu_identity(self) -> tuple[str, str, str]:
+    def _gpu_identity(self, gpu_uuid: str) -> tuple[str, str, str]:
         output = self._run(
             [
                 self.nvidia_smi,
                 "--query-gpu=name,uuid,driver_version",
                 "--format=csv,noheader,nounits",
-                "--id=0",
+                f"--id={gpu_uuid}",
             ]
         ).stdout.strip()
         name, uuid, driver = (item.strip() for item in output.split(",", 2))
@@ -847,7 +876,7 @@ class LocalSnapshotTools:
         oracle: Oracle,
         workdir: Path,
     ) -> SnapshotManifest:
-        gpu_name, gpu_uuid, driver_version = self._gpu_identity()
+        gpu_name, gpu_uuid, driver_version = self._gpu_identity(inventory.gpu_uuid)
         torch_version, cuda_runtime = self._torch_identity()
         host_id_path = Path("/etc/machine-id")
         host_id = host_id_path.read_text().strip()
@@ -905,7 +934,7 @@ class LocalSnapshotTools:
             os.close(parent_fd)
 
     def current_identity(self, manifest: SnapshotManifest) -> SnapshotManifest:
-        gpu_name, gpu_uuid, driver_version = self._gpu_identity()
+        gpu_name, gpu_uuid, driver_version = self._gpu_identity(manifest.gpu_uuid)
         torch_version, cuda_runtime = self._torch_identity()
         host_id = Path("/etc/machine-id").read_text().strip()
         source_revision = self._source_revision()
@@ -1147,6 +1176,7 @@ class LocalSnapshotTools:
                     "--ext-unix-sk",
                     "--tcp-established",
                     "--link-remap",
+                    "--file-locks",
                     "--restore-detached",
                     "--pidfile",
                     str(pidfile),

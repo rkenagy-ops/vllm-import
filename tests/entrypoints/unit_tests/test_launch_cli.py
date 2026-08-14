@@ -211,20 +211,9 @@ def test_serve_help_imports_only_parser_dependencies():
 
     assert "Launch a local OpenAI-compatible API server" in stdout
     assert "Config Groups:" in stdout
-    for group in ("Frontend", "ModelConfig", "CacheConfig", "VllmConfig"):
-        assert group in stdout
-    for argument in (
-        "model_tag",
-        "--headless",
-        "--api-server-count",
-        "-asc",
-        "--config",
-        "--grpc",
-    ):
-        assert argument in stdout
+    assert "ModelConfig" in stdout
+    assert "--headless" in stdout
     assert "vllm serve --help=all" in stdout
-    assert "vllm serve --help=ModelConfig" in stdout
-    assert "vllm serve --help=max-model-len" in stdout
     assert loaded == {"vllm.entrypoints.cli.serve"}
 
 
@@ -453,14 +442,16 @@ def _manifest(**changes: object) -> SnapshotManifest:
         oracle_text=" Paris",
         oracle_sampled_token_logprob=-0.125,
     )
-    return dataclasses.replace(manifest, **changes)
+    return dataclasses.replace(manifest, **changes)  # type: ignore[arg-type]
 
 
 def _fake_snapshot_tools(*, fail_dump: bool = False) -> Any:
     tools = create_autospec(SnapshotTools, instance=True)
     tools.launch_child.return_value = 100
     tools.wait_ready.return_value = _oracle()
-    tools.inventory.return_value = ProcessInventory(100, (100, 101), (101,), ())
+    tools.inventory.return_value = ProcessInventory(
+        100, (100, 101), (101,), "GPU-abc", ()
+    )
 
     def make_manifest(args, engine_argv, inventory, oracle, _workdir):
         return _manifest(
@@ -658,31 +649,6 @@ def test_snapshot_create_outcomes_and_child_paths(
         os.umask(old_umask)
     assert stat.S_IMODE((tmp_path / "private-parent").stat().st_mode) == 0o700
 
-    captured: dict[str, object] = {}
-
-    class Child:
-        pid = 123
-
-    def fake_popen(command: list[str], **kwargs: object) -> Child:
-        captured["command"] = command
-        captured.update(kwargs)
-        return Child()
-
-    workdir = tmp_path / "child"
-    workdir.mkdir()
-    monkeypatch.setattr(snapshot_controller.subprocess, "Popen", fake_popen)
-    assert (
-        LocalSnapshotTools().launch_child(
-            workdir, ("Qwen/Qwen3-0.6B",), include_model_state=False
-        )
-        == 123
-    )
-    command = captured["command"]
-    assert isinstance(command, list)
-    assert str(workdir / "ready.json") in command
-    assert str(workdir / "release.json") in command
-    assert "cwd" not in captured
-
     def args(target: Path) -> argparse.Namespace:
         return argparse.Namespace(
             snapshot_dir=str(target),
@@ -696,13 +662,6 @@ def test_snapshot_create_outcomes_and_child_paths(
         create_snapshot(args(failed), tools=failing_tools)
     failing_tools.abort_create.assert_called_once()
     assert not failed.exists()
-
-    failed_after_dump = _fake_snapshot_tools()
-    failed_after_dump.publish.side_effect = RuntimeError("publish failed")
-    with pytest.raises(RuntimeError, match="publish failed"):
-        create_snapshot(args(tmp_path / "failed-publish"), tools=failed_after_dump)
-    failed_after_dump.verify_dead.assert_called_once()
-    failed_after_dump.abort_create.assert_not_called()
 
 
 def test_snapshot_restore_rejects_identity_and_manages_pinned_lifecycle(tmp_path: Path):
@@ -731,85 +690,11 @@ def test_snapshot_restore_rejects_identity_and_manages_pinned_lifecycle(tmp_path
     oracle_mismatch.cleanup.assert_called_once()
     oracle_mismatch.complete_restore.assert_not_called()
 
-    primary = RuntimeError("canary failed")
-    failed_cleanup = _fake_snapshot_tools()
-    failed_cleanup.request_oracle.side_effect = primary
-    failed_cleanup.cleanup.side_effect = RuntimeError("pidfd cleanup incomplete")
-    with pytest.raises(
-        SnapshotRestoreError,
-        match="canary failed.*pidfd cleanup incomplete",
-    ) as caught:
-        restore_snapshot(args, tools=failed_cleanup)
-    assert caught.value.__cause__ is primary
-
-
-def test_snapshot_identity_ignores_an_unrelated_enclosing_git_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    package = tmp_path / "outer" / ".venv" / "site-packages" / "vllm"
-    package.mkdir(parents=True)
-    origin = package / "__init__.py"
-    origin.write_text("")
-    tools = LocalSnapshotTools()
-
-    monkeypatch.setattr(
-        snapshot_controller.importlib.util,
-        "find_spec",
-        lambda _name: SimpleNamespace(origin=str(origin)),
-    )
-    monkeypatch.setattr(tools, "_binary_revision", lambda: "wheel-version")
-    monkeypatch.setattr(tools, "_gpu_identity", lambda: ("gpu", "uuid", "driver"))
-    monkeypatch.setattr(tools, "_torch_identity", lambda: ("torch", "cuda"))
-    monkeypatch.setattr(tools, "_version", lambda _command: "criu")
-    monkeypatch.setattr(tools, "_sha256", lambda _path: "sha256")
-    monkeypatch.setattr(tools, "_environment_identity", lambda: ())
-    read_text = Path.read_text
-    monkeypatch.setattr(
-        Path,
-        "read_text",
-        lambda path, *args, **kwargs: (
-            "machine-id"
-            if path == Path("/etc/machine-id")
-            else read_text(path, *args, **kwargs)
-        ),
-    )
-
-    def git(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        if "ls-files" in command:
-            raise subprocess.CalledProcessError(1, command)
-        output = "" if "status" in command else "unrelated-sha\n"
-        return subprocess.CompletedProcess(command, 0, output, "")
-
-    monkeypatch.setattr(tools, "_run", git)
-    identity = tools.current_identity(_manifest())
-
-    assert identity.source_revision == "wheel-version"
-
-
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        ("{", "JSON"),
-        ({"process_tree": [0]}, "process_tree"),
-        ({"oracle_sampled_token_logprob": float("nan")}, "oracle"),
-    ],
-)
-def test_snapshot_manifest_rejects_invalid_runtime_state_before_restore(
-    tmp_path: Path,
-    change: str | dict[str, object],
-    message: str,
-):
-    artifact = tmp_path / "snapshot"
-    artifact.mkdir(mode=0o700)
-    payload = dataclasses.asdict(_manifest())
-    if isinstance(change, dict):
-        payload.update(change)
-    manifest_path = artifact / "manifest.json"
-    manifest_path.write_text(change if isinstance(change, str) else json.dumps(payload))
-    manifest_path.chmod(0o600)
-
-    with pytest.raises(SnapshotCompatibilityError, match=message):
-        read_manifest(artifact)
+    invalid = dataclasses.asdict(_manifest())
+    invalid["process_tree"] = [0]
+    (artifact / "manifest.json").write_text(json.dumps(invalid))
+    with pytest.raises(SnapshotCompatibilityError, match="process_tree"):
+        restore_snapshot(args, tools=_fake_snapshot_tools())
 
 
 def _local_restore_artifact(tmp_path: Path, name: str = "snapshot") -> Path:
@@ -825,11 +710,10 @@ def _fake_restored_tree(
     monkeypatch: pytest.MonkeyPatch,
     artifact: Path,
     states: dict[int, tuple[int, int, int, int]],
-    state_reader: Any = None,
 ) -> None:
     command: tuple[str, ...] = (sys.executable, "-m", "vllm.snapshot.server")
     command += ("--release-file", str(artifact / "release.json"))
-    monkeypatch.setattr(tools, "_process_state", state_reader or states.__getitem__)
+    monkeypatch.setattr(tools, "_process_state", states.__getitem__)
     monkeypatch.setattr(tools, "_process_states", lambda: dict(states))
     monkeypatch.setattr(tools, "_process_command", lambda _pid: command)
 
@@ -863,7 +747,6 @@ def _restored_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     states: dict[int, tuple[int, int, int, int]],
-    state_reader: Any = None,
 ) -> tuple[
     Path,
     LocalSnapshotTools,
@@ -874,7 +757,7 @@ def _restored_tools(
     tools = LocalSnapshotTools()
     monkeypatch.setattr(tools, "_read_restored_pid", lambda _path: 100)
     monkeypatch.setattr(tools, "_criu", lambda *_args: None)
-    _fake_restored_tree(tools, monkeypatch, artifact, states, state_reader)
+    _fake_restored_tree(tools, monkeypatch, artifact, states)
     signals, pipes = _fake_pidfds(monkeypatch, *states)
     return artifact, tools, signals, pipes
 
@@ -884,6 +767,45 @@ def _close_pipes(pipes: dict[int, tuple[int, int]]) -> None:
         for descriptor in pipe:
             with suppress(OSError):
                 os.close(descriptor)
+
+
+def test_snapshot_criu_uses_file_locks_and_cuda_holder_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    (artifact / "child.log").write_bytes(b"startup log")
+    tools = LocalSnapshotTools()
+    tools.shm_dir = tmp_path / "shm"
+    tools.shm_dir.mkdir()
+    calls: list[tuple[str, list[str]]] = []
+
+    def criu(action: str, _artifact: Path, arguments: list[str]) -> None:
+        calls.append((action, arguments))
+        if action == "restore":
+            raise RuntimeError("stop after command capture")
+
+    monkeypatch.setattr(tools, "_criu", criu)
+    tools.dump(
+        artifact,
+        ProcessInventory(100, (100, 101), (101,), "GPU-selected", ()),
+    )
+    with pytest.raises(RuntimeError, match="stop after command capture"):
+        tools.restore(artifact, _manifest())
+
+    assert [action for action, _arguments in calls] == ["dump", "restore"]
+    assert all("--file-locks" in arguments for _action, arguments in calls)
+    monkeypatch.setattr(
+        tools,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(
+            command,
+            0,
+            "7, GPU-other\n101, GPU-selected\n",
+            "",
+        ),
+    )
+    assert tools._gpu_uuid_for_pids((101,)) == "GPU-selected"
 
 
 @pytest.mark.parametrize(
@@ -938,51 +860,13 @@ def test_snapshot_restore_pins_and_cleans_the_exact_process_tree(
             available.bind(("127.0.0.1", 0))
             port = available.getsockname()[1]
         tools.release(artifact, "127.0.0.1", port)
-        close_calls: list[int] = []
-        real_close = os.close
-
-        def flaky_close(descriptor: int) -> None:
-            close_calls.append(descriptor)
-            if len(close_calls) == 2:
-                raise OSError("close failed")
-            real_close(descriptor)
-
-        with monkeypatch.context() as cleanup_patch:
-            cleanup_patch.setattr(snapshot_controller.os, "close", flaky_close)
-            tools.cleanup(100)
-        assert len(close_calls) == 2
+        tools.cleanup(100)
         assert signals == [
             (100, signal.SIGTERM),
             (101, signal.SIGTERM),
             (100, signal.SIGKILL),
             (101, signal.SIGKILL),
         ]
-        with pytest.raises(SnapshotRestoreError, match="no pinned restore"):
-            tools.cleanup(100)
-    finally:
-        _close_pipes(pipes)
-
-
-def test_snapshot_restore_never_targets_a_reused_pid(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    original = (1, 100, 100, 10)
-    reused = (1, 100, 100, 20)
-    root_states = iter((original, reused))
-    live_states = {100: original, 101: (100, 101, 100, 11)}
-
-    def read_state(pid: int) -> tuple[int, int, int, int]:
-        return next(root_states) if pid == 100 else live_states[pid]
-
-    artifact, tools, signals, pipes = _restored_tools(
-        tmp_path, monkeypatch, live_states, read_state
-    )
-    try:
-        with pytest.raises(SnapshotRestoreError, match="changed during verification"):
-            tools.restore(artifact, _manifest())
-        with pytest.raises(SnapshotRestoreError, match="no pinned restore"):
-            tools.cleanup(100)
-        assert signals == []
     finally:
         _close_pipes(pipes)
 

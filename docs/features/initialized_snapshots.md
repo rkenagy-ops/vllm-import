@@ -39,6 +39,11 @@ Snapshots currently require all of the following:
 - Compact capture requires a remote model ID and an immutable 40-character
   `--revision`. Use `--include-model-state` for local model directories or
   mutable revisions.
+- The container filesystem and generated-cache files referenced by the captured
+  process must remain available at the same paths. CRIU restores held file
+  locks, but the snapshot does not copy every regular file or file-backed
+  mapping into the artifact. Rotating a referenced JIT cache invalidates the
+  snapshot.
 
 The official `vllm/vllm-openai` Linux x86-64 image includes pinned CRIU, its
 matching CUDA plugin, and a source-built helper based on NVIDIA Dynamo's
@@ -159,6 +164,9 @@ workflow that owns, creates, or consumes `link_remap.*` entries there.
   multi-GPU communicator state.
 - CRIU and CUDA checkpoint support varies by kernel and driver. A successful
   artifact on one host is not evidence that another host is compatible.
+- Package files, shared libraries, and generated cache entries opened or mapped
+  by the process are part of the same-host compatibility boundary. Preserve the
+  container filesystem and cache roots for the lifetime of the artifact.
 - A snapshot can include application secrets or request state present in the
   process. Build it before serving user traffic and protect it like model
   weights and process memory.

@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
@@ -44,6 +45,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
+    convert_k3_situ_weight_to_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
     mxfp4_round_up_hidden_size_and_intermediate_size,
@@ -55,6 +57,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     make_nvfp4_moe_quant_config,
     select_nvfp4_moe_backend,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import _use_k3_situ_aiter
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     OCP_MX_BLOCK_SIZE,
     OCP_MX_Scheme,
@@ -89,6 +92,17 @@ __all__ = [
     "QuarkOCP_MX_MoEMethod",
     "QuarkNvfp4MoEMethod",
 ]
+
+
+def _use_k3_situ_aiter_a8w4(
+    moe: FusedMoEConfig, ocp_mx_scheme: OCP_MX_Scheme | str
+) -> bool:
+    """Whether Quark K3 should override A4 activations with native A8."""
+    return (
+        ocp_mx_scheme == "w_mxfp4_a_mxfp4"
+        and envs.VLLM_ROCM_USE_AITER_MOE_SITUV2_A8W4
+        and _use_k3_situ_aiter(moe)
+    )
 
 
 class QuarkMoEMethod(FusedMoEMethodBase):
@@ -1091,8 +1105,16 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         else:
             self.static_input_scales = False
 
+        self.is_k3_situ_aiter_a8w4 = _use_k3_situ_aiter_a8w4(moe, self.ocp_mx_scheme)
+
         # Select backend based on OCP MX scheme
-        if self.ocp_mx_scheme == "w_mxfp4":
+        if self.is_k3_situ_aiter_a8w4:
+            # The checkpoint declares dynamic MXFP4 activations. This explicit
+            # opt-in keeps its packed MXFP4 weights/scales but quantizes SiTU
+            # activations to FP8 in AITER's native SiTUv2 A8W4 kernels.
+            self.mxfp4_backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
+            self.experts_cls = backend_to_kernel_cls(self.mxfp4_backend)[0]
+        elif self.ocp_mx_scheme == "w_mxfp4":
             # W4A16: weight-only MXFP4
             self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
         elif self.ocp_mx_scheme == "w_mxfp4_a_fp8" and self.static_input_scales:
@@ -1137,6 +1159,13 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         logger.info_once(
             f"Using {self.mxfp4_backend.value} backend for {self.ocp_mx_scheme}"
         )
+        if self.is_k3_situ_aiter_a8w4:
+            logger.warning_once(
+                "Kimi-K3 Quark checkpoint declares dynamic MXFP4 activations; "
+                "VLLM_ROCM_USE_AITER_MOE_SITUV2_A8W4=1 explicitly overrides "
+                "routed-MoE activations to FP8 and uses native AITER SiTUv2 "
+                "A8W4 with MXFP4 weights."
+            )
 
     def maybe_roundup_sizes(
         self,
@@ -1156,7 +1185,10 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         if self.mxfp4_backend is not None:
             hidden_size, intermediate_size_per_partition = (
                 mxfp4_round_up_hidden_size_and_intermediate_size(
-                    self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+                    self.mxfp4_backend,
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    activation=self.moe.activation,
                 )
             )
         return hidden_size, intermediate_size_per_partition
@@ -1278,7 +1310,28 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
             layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer):
+        if self.is_k3_situ_aiter_a8w4:
+            self._setup_kernel_k3_situ(layer)
+            return
         self._setup_kernel(layer)
+
+    def _setup_kernel_k3_situ(self, layer: RoutedExperts) -> None:
+        w13, w2, w13_scale, w2_scale = convert_k3_situ_weight_to_kernel_format(layer)
+        replace_parameter(layer, "w13_weight", w13)
+        replace_parameter(layer, "w2_weight", w2)
+        replace_parameter(layer, "w13_weight_scale", w13_scale)
+        replace_parameter(layer, "w2_weight_scale", w2_scale)
+        torch.accelerator.empty_cache()
+
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        if self.moe_quant_config is not None and self.experts_cls is not None:
+            self.moe_kernel = make_mxfp4_moe_kernel(
+                moe_quant_config=self.moe_quant_config,
+                moe_config=self.moe,
+                mxfp4_backend=self.mxfp4_backend,
+                experts_cls=self.experts_cls,
+                routing_tables=layer._expert_routing_tables(),
+            )
 
     def _setup_kernel(self, layer: RoutedExperts):
         """Setup kernel using oracle functions for MXFP4 schemes (W4A16, W4A8)."""

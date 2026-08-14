@@ -485,6 +485,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # so this is None; its own split uses self.decode_threshold.
     reorder_batch_threshold: int | None = None
     requires_block_table_width = True
+    force_varlen_flattening = False
 
     @classmethod
     def get_cudagraph_support(
@@ -495,6 +496,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if _supports_varlen_paged_mqa_logits():
             return AttentionCGSupport.ALWAYS
         return AttentionCGSupport.UNIFORM_BATCH
+
+    def _configure_decode_path(self) -> None:
+        """Apply model-specific decode-path overrides before logging."""
 
     def __init__(self, *args, block_table_width: int, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -546,7 +550,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             100
         ) and next_n not in (1, 2)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()
-        self.force_varlen_flattening = False
+        self._configure_decode_path()
         logger.info_once(
             "DSA indexer decode path: use_flattening=%s supports_varlen=%s "
             "(next_n=%d, use_fp4_indexer_cache=%s)",
@@ -698,6 +702,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # The context lengths are therefore
                 # [10-3, 7-1, 12-4, 0-0] = [7, 6, 8, 0].
 
+                # Adaptive verification may redistribute decode rows on device,
+                # but compact_batch() and reallocate_drafts() preserve the batch
+                # token total. output_size relies on that invariant to avoid a
+                # device synchronization here.
                 # 3 + 1 + 4 + 0 = 8
                 actual_expanded = int(decode_lens_cpu.sum().item())
 
@@ -1056,8 +1064,7 @@ class DeepseekV4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             return AttentionCGSupport.ALWAYS
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def _configure_decode_path(self) -> None:
         spec_config = self.vllm_config.speculative_config
         self.force_varlen_flattening = (
             current_platform.is_rocm()

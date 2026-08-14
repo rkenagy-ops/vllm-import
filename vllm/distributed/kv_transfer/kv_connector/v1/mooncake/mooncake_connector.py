@@ -962,9 +962,7 @@ class MooncakeConnectorWorker:
         self.seen_base_addresses: list[int] = []
 
         assert (parallel_config := vllm_config.parallel_config)
-        dp_rank = parallel_config.data_parallel_index
-        dp_local_rank = parallel_config.data_parallel_rank_local
-        self.dp_rank = dp_local_rank if parallel_config.local_engines_only else dp_rank
+        self.dp_rank = parallel_config.data_parallel_index
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.pp_rank = get_pp_group().rank_in_group
 
@@ -2127,13 +2125,18 @@ def group_concurrent_contiguous(
     return src_groups, dst_groups
 
 
-def get_mooncake_side_channel_port(vllm_config: VllmConfig) -> int:
-    # This logic is now centralized
-    return (
-        envs.VLLM_MOONCAKE_BOOTSTRAP_PORT
-        + vllm_config.parallel_config.data_parallel_index
-        * vllm_config.parallel_config.tensor_parallel_size
-    )
+def _get_bootstrap_port(vllm_config: VllmConfig) -> int:
+    """Return the bootstrap server port for the current DP rank.
+
+    In external/hybrid LB mode each DP rank gets its own port so that
+    every supervised child can run its own bootstrap server without
+    colliding.
+    """
+    parallel_config = vllm_config.parallel_config
+    base = envs.VLLM_MOONCAKE_BOOTSTRAP_PORT
+    if parallel_config.local_engines_only:
+        return base + parallel_config.data_parallel_index
+    return base
 
 
 def _async_loop(loop: asyncio.AbstractEventLoop):
@@ -2150,9 +2153,9 @@ def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
         return False
 
     # In hybrid or external LB mode,
-    # each instance should have its own bootstrap server.
+    # each DP rank launches its own bootstrap server on a unique port.
     if parallel_config.local_engines_only:
-        return parallel_config.data_parallel_rank_local == 0
+        return True
 
     # In internal LB mode,
     # only the first data-parallel engine should launch the bootstrap server.
@@ -2175,5 +2178,5 @@ def get_mooncake_bootstrap_addr(vllm_config: VllmConfig) -> tuple[str, int]:
         host = parallel_config.master_addr
     else:
         host = parallel_config.data_parallel_master_ip
-    port = envs.VLLM_MOONCAKE_BOOTSTRAP_PORT
+    port = _get_bootstrap_port(vllm_config)
     return (host, port)

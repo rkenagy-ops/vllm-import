@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import torch
 
@@ -455,6 +455,31 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         # Block scale for the preshuffled weight; None = not preshuffled.
         self._wqa_wkv_scale: torch.Tensor | None = None
         self._wo_b_scale: torch.Tensor | None = None
+
+        if self.indexer is None:
+            # Only CSA layers (compress_ratio=4, indexer present) use multi-stream
+            # overlap on ROCm. HCA layers (compress_ratio=128, indexer absent) run
+            # the compressor sequentially via the base forward() HCA path.
+            self.aux_stream_list = None
+        else:
+            # Disable indexer-inner stream overlap, keep that serial on ROCm.
+            self.indexer.aux_stream = None
+
+    def attn_gemm_parallel_execute(self, hidden_states) -> tuple[Any, ...]:
+        # When CSA multi-stream overlap is enabled the available aux streams are
+        # reserved for the attention-level overlap in attention_impl().  To avoid
+        # contention we temporarily clear aux_stream_list so that the base-class
+        # input-GEMM fan-out runs serially on the default stream.  The streams
+        # are restored afterwards so they remain available for the outer
+        # execute_in_parallel / maybe_execute_in_parallel dispatch.
+        if self.aux_stream_list is None:
+            return super().attn_gemm_parallel_execute(hidden_states)
+        saved_streams = self.aux_stream_list
+        self.aux_stream_list = None
+        try:
+            return super().attn_gemm_parallel_execute(hidden_states)
+        finally:
+            self.aux_stream_list = saved_streams
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:

@@ -20,9 +20,8 @@ Snapshots currently require all of the following:
   custom middleware, TLS, or a Unix domain socket.
 - No established TCP connections to a peer outside the captured process tree.
   Snapshot creation records tree-owned connections and rejects external peers.
-- [CRIU](https://github.com/checkpoint-restore/criu),
-  [cuda-checkpoint](https://github.com/NVIDIA/cuda-checkpoint), and NVIDIA's
-  CRIU CUDA plugin installed on the host.
+- [CRIU](https://github.com/checkpoint-restore/criu), its matching CUDA plugin,
+  and a `cuda-checkpoint`-compatible helper installed in the runtime.
 - `criu`, `cuda-checkpoint`, and `nvidia-smi` available on `PATH`.
 - Either root execution or passwordless `sudo` for CRIU.
 - `io_uring` disabled for the vLLM process before snapshot creation because
@@ -41,7 +40,15 @@ Snapshots currently require all of the following:
   `--revision`. Use `--include-model-state` for local model directories or
   mutable revisions.
 
-Set `CRIU_CUDA_PLUGIN_DIR` to the directory containing `cuda_plugin.so`:
+The official `vllm/vllm-openai` Linux x86-64 image includes pinned CRIU, its
+matching CUDA plugin, and a source-built helper based on NVIDIA Dynamo's
+Apache-2.0 implementation of the public CUDA Driver checkpoint APIs. The
+container still requires a compatible host driver and kernel plus the CRIU
+privileges described above. Arm64 images do not include this experimental
+runtime.
+
+For wheel or source installations, install those dependencies separately and
+set `CRIU_CUDA_PLUGIN_DIR` to the directory containing `cuda_plugin.so`:
 
 ```bash
 export CRIU_CUDA_PLUGIN_DIR=/path/to/criu/plugins

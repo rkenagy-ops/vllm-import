@@ -152,6 +152,23 @@ def test_vllm_openai_image_embeds_metadata_contract() -> None:
         assert expected in dockerfile
 
 
+def test_runtime_image_embeds_initialized_snapshot_dependencies() -> None:
+    dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text()
+
+    for expected in (
+        "ARG CRIU_VERSION=4.2.1",
+        "ARG CRIU_SOURCE_SHA256=feffdf4638125ebb12d2434754f80a1d7",
+        "ARG DYNAMO_CHECKPOINT_HELPER_COMMIT=",
+        "ARG DYNAMO_CHECKPOINT_HELPER_SHA256=",
+        'if [ "${TARGETPLATFORM}" = "linux/amd64" ]',
+        '-j"$(nproc)" criu cuda_plugin',
+        "CRIU_CUDA_PLUGIN_DIR=/usr/local/lib/criu",
+        "criu --version",
+        "cuda-checkpoint --help",
+    ):
+        assert expected in dockerfile
+
+
 def test_rocm_ci_base_bake_embeds_content_hash_label() -> None:
     bake_file = (REPO_ROOT / "docker" / "docker-bake-rocm.hcl").read_text()
 

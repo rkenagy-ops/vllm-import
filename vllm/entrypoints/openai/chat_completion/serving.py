@@ -22,6 +22,7 @@ from vllm.entrypoints.generate.base.serving import (
     build_per_request_timing_metrics,
     clamp_prompt_logprobs,
     format_token_id_placeholder,
+    make_completion_tokens_details,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionLogProb,
@@ -36,6 +37,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatMessage,
 )
 from vllm.entrypoints.openai.engine.protocol import (
+    CompletionTokenUsageInfo,
     DeltaMessage,
     ErrorResponse,
     FunctionCall,
@@ -439,6 +441,8 @@ class OpenAIServingChat(GenerateBaseServing):
         # Send response for each token for each request.n (index)
         num_choices = 1 if request.n is None else request.n
         previous_num_tokens = [0] * num_choices
+        accepted_prediction_tokens = [0] * num_choices
+        rejected_prediction_tokens = [0] * num_choices
         finish_reason_sent = [False] * num_choices
         num_prompt_tokens = 0
         num_cached_tokens = None
@@ -631,6 +635,8 @@ class OpenAIServingChat(GenerateBaseServing):
 
                     # set the previous values for the next iteration
                     previous_num_tokens[i] += len(output.token_ids)
+                    accepted_prediction_tokens[i] = output.num_accepted_spec_tokens
+                    rejected_prediction_tokens[i] = output.num_rejected_spec_tokens
 
                     # if the message delta is None (e.g. because it was a
                     # "control token" for tool calls or the parser otherwise
@@ -757,6 +763,20 @@ class OpenAIServingChat(GenerateBaseServing):
                             completion_tokens=completion_tokens,
                             total_tokens=num_prompt_tokens + completion_tokens,
                         )
+                        if (
+                            accepted_prediction_tokens[i]
+                            or rejected_prediction_tokens[i]
+                        ):
+                            chunk.usage.completion_tokens_details = (
+                                CompletionTokenUsageInfo(
+                                    accepted_prediction_tokens=(
+                                        accepted_prediction_tokens[i]
+                                    ),
+                                    rejected_prediction_tokens=(
+                                        rejected_prediction_tokens[i]
+                                    ),
+                                )
+                            )
 
                     data = chunk.model_dump_json(exclude_unset=True)
                     yield f"data: {data}\n\n"
@@ -776,6 +796,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cache_creation_tokens,
                     mm_token_counts,
                 )
+                if any(accepted_prediction_tokens) or any(rejected_prediction_tokens):
+                    final_usage.completion_tokens_details = CompletionTokenUsageInfo(
+                        accepted_prediction_tokens=sum(accepted_prediction_tokens),
+                        rejected_prediction_tokens=sum(rejected_prediction_tokens),
+                    )
 
                 # In streaming, metrics ride on this final usage chunk, which is
                 # only emitted when usage reporting is enabled (i.e.
@@ -1064,6 +1089,9 @@ class OpenAIServingChat(GenerateBaseServing):
             final_res.num_cached_tokens,
             final_res.num_cache_creation_tokens,
             mm_token_counts,
+        )
+        usage.completion_tokens_details = make_completion_tokens_details(
+            final_res.outputs
         )
 
         request_metadata.final_usage_info = usage

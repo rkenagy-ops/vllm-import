@@ -4,12 +4,14 @@
 import argparse
 import ast
 import dataclasses
+import fcntl
 import hashlib
 import importlib.metadata
 import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -18,7 +20,8 @@ import subprocess
 import sys
 import time
 import urllib.request
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +30,7 @@ from typing import Protocol
 from vllm.snapshot.manifest import (
     SnapshotCompatibilityError,
     SnapshotManifest,
+    SnapshotSecurityError,
     SocketIdentity,
     validate_artifact_root,
     validate_identity,
@@ -40,7 +44,7 @@ class SnapshotCreateError(RuntimeError):
 
 
 class SnapshotRestoreError(RuntimeError):
-    """Snapshot restore failed and the restored tree was cleaned up."""
+    """Snapshot restore failed."""
 
 
 @dataclass(frozen=True)
@@ -164,7 +168,7 @@ class SnapshotTools(Protocol):
         self, host: str | None, port: int, manifest: SnapshotManifest
     ) -> Oracle: ...
 
-    def cleanup(self, root_pid: int, manifest: SnapshotManifest) -> None: ...
+    def cleanup(self, root_pid: int) -> None: ...
 
 
 def _remove_snapshot_option(argv: tuple[str, ...]) -> tuple[str, ...]:
@@ -270,7 +274,7 @@ def restore_snapshot(
             )
     except BaseException as error:
         if root_pid is not None:
-            toolset.cleanup(root_pid, manifest)
+            toolset.cleanup(root_pid)
         if isinstance(error, SnapshotRestoreError):
             raise
         raise SnapshotRestoreError(str(error)) from error
@@ -536,6 +540,32 @@ class LocalSnapshotTools:
             if path.name.removeprefix("link_remap.").isdigit()
         }
 
+    @contextmanager
+    def _link_remap_lock(self) -> Iterator[None]:
+        path = self.shm_dir / f".vllm-snapshot-link-remap-{os.getuid()}.lock"
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except OSError as error:
+            raise SnapshotSecurityError(
+                f"invalid snapshot link-remap lock: {path}"
+            ) from error
+        try:
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+            ):
+                raise SnapshotSecurityError(f"invalid snapshot link-remap lock: {path}")
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
     def _capture_link_remaps(self, artifact: Path, names: set[str]) -> None:
         if not names:
             return
@@ -565,50 +595,61 @@ class LocalSnapshotTools:
                 os.close(source_fd)
             source.unlink()
 
-    def _restore_link_remaps(self, artifact: Path) -> None:
+    def _restore_link_remaps(self, artifact: Path) -> set[str]:
         source_dir = artifact / "link-remaps"
         if not source_dir.exists():
-            return
-        for source in sorted(source_dir.iterdir()):
-            if (
-                not source.name.removeprefix("link_remap.").isdigit()
-                or source.is_symlink()
-                or not source.is_file()
-            ):
-                raise SnapshotRestoreError(f"invalid saved link remap: {source}")
-            payload = source.read_bytes()
-            target = self.shm_dir / source.name
-            try:
-                descriptor = os.open(
-                    target,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-            except FileExistsError as error:
+            return set()
+        created: set[str] = set()
+        try:
+            for source in sorted(source_dir.iterdir()):
+                if (
+                    not source.name.removeprefix("link_remap.").isdigit()
+                    or source.is_symlink()
+                    or not source.is_file()
+                ):
+                    raise SnapshotRestoreError(f"invalid saved link remap: {source}")
+                payload = source.read_bytes()
+                target = self.shm_dir / source.name
                 try:
                     descriptor = os.open(
                         target,
-                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
                     )
-                except OSError:
-                    raise SnapshotRestoreError(
-                        f"conflicting CRIU link remap exists: {target}"
-                    ) from error
-                with os.fdopen(descriptor, "rb") as existing:
-                    metadata = os.fstat(existing.fileno())
-                    if (
-                        not stat.S_ISREG(metadata.st_mode)
-                        or metadata.st_uid != os.getuid()
-                        or existing.read() != payload
-                    ):
+                except FileExistsError as error:
+                    try:
+                        descriptor = os.open(
+                            target,
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                        )
+                    except OSError:
                         raise SnapshotRestoreError(
                             f"conflicting CRIU link remap exists: {target}"
                         ) from error
-                continue
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(payload)
-                output.flush()
-                os.fsync(output.fileno())
+                    with os.fdopen(descriptor, "rb") as existing:
+                        metadata = os.fstat(existing.fileno())
+                        if (
+                            not stat.S_ISREG(metadata.st_mode)
+                            or metadata.st_uid != os.getuid()
+                            or existing.read() != payload
+                        ):
+                            raise SnapshotRestoreError(
+                                f"conflicting CRIU link remap exists: {target}"
+                            ) from error
+                    continue
+                created.add(source.name)
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(payload)
+                    output.flush()
+                    os.fsync(output.fileno())
+        except BaseException:
+            for name in created:
+                (self.shm_dir / name).unlink(missing_ok=True)
+            raise
+        return created
 
     def _reset_child_log(self, artifact: Path) -> None:
         size_path = artifact / "child.log.snapshot-size"
@@ -640,32 +681,33 @@ class LocalSnapshotTools:
         images.mkdir(mode=0o700)
         fd_map = workdir / "ignored-nvidia-fds.tsv"
         fd_map.touch(mode=0o600)
-        remaps_before = self._link_remap_names()
-        try:
-            self._criu(
-                "dump",
+        with self._link_remap_lock():
+            remaps_before = self._link_remap_names()
+            try:
+                self._criu(
+                    "dump",
+                    workdir,
+                    [
+                        "--tree",
+                        str(inventory.root_pid),
+                        "--images-dir",
+                        str(images),
+                        "--log-file",
+                        "dump.log",
+                        "--shell-job",
+                        "--ext-unix-sk",
+                        "--tcp-established",
+                        "--link-remap",
+                    ],
+                )
+            except BaseException:
+                for name in self._link_remap_names() - remaps_before:
+                    (self.shm_dir / name).unlink(missing_ok=True)
+                raise
+            self._capture_link_remaps(
                 workdir,
-                [
-                    "--tree",
-                    str(inventory.root_pid),
-                    "--images-dir",
-                    str(images),
-                    "--log-file",
-                    "dump.log",
-                    "--shell-job",
-                    "--ext-unix-sk",
-                    "--tcp-established",
-                    "--link-remap",
-                ],
+                self._link_remap_names() - remaps_before,
             )
-        except BaseException:
-            for name in self._link_remap_names() - remaps_before:
-                (self.shm_dir / name).unlink(missing_ok=True)
-            raise
-        self._capture_link_remaps(
-            workdir,
-            self._link_remap_names() - remaps_before,
-        )
         self._record_child_log_size(workdir)
 
     def verify_dead(self, inventory: ProcessInventory) -> None:
@@ -869,6 +911,19 @@ class LocalSnapshotTools:
             environment=self._environment_identity(),
         )
 
+    def _read_restored_pid(self, pidfile: Path) -> int:
+        try:
+            payload = self._run([*self._privileged(), "cat", str(pidfile)]).stdout
+        except Exception as error:
+            raise SnapshotRestoreError("restored PID file is missing") from error
+        match = re.fullmatch(r"([1-9][0-9]{0,9})\n?", payload)
+        if match is None:
+            raise SnapshotRestoreError("restored PID file is invalid")
+        restored_pid = int(match.group(1))
+        if restored_pid > 2**31 - 1:
+            raise SnapshotRestoreError("restored PID file is invalid")
+        return restored_pid
+
     def restore(self, artifact: Path, manifest: SnapshotManifest) -> int:
         if not manifest.process_tree:
             raise SnapshotRestoreError("captured process tree is empty")
@@ -878,41 +933,47 @@ class LocalSnapshotTools:
         pidfile = artifact / "restored.pid"
         pidfile.unlink(missing_ok=True)
         self._reset_child_log(artifact)
-        self._restore_link_remaps(artifact)
-        self._criu(
-            "restore",
-            artifact,
-            [
-                "--images-dir",
-                str(artifact / "images"),
-                "--log-file",
-                "restore.log",
-                "--shell-job",
-                "--ext-unix-sk",
-                "--tcp-established",
-                "--link-remap",
-                "--restore-detached",
-                "--pidfile",
-                str(pidfile),
-            ],
-        )
-        try:
-            restored_pid = int(
-                self._run([*self._privileged(), "cat", str(pidfile)]).stdout
-            )
-            if restored_pid != expected_root_pid:
-                raise SnapshotRestoreError(
-                    "restored PID does not match the captured process tree"
-                )
-            return restored_pid
-        except BaseException:
+        with self._link_remap_lock():
+            staged_remaps: set[str] = set()
             try:
-                self.cleanup(expected_root_pid, manifest)
-            except BaseException as cleanup_error:
-                raise SnapshotRestoreError(
-                    "restored PID acquisition failed and cleanup did not complete"
-                ) from cleanup_error
-            raise
+                staged_remaps = self._restore_link_remaps(artifact)
+                try:
+                    self._criu(
+                        "restore",
+                        artifact,
+                        [
+                            "--images-dir",
+                            str(artifact / "images"),
+                            "--log-file",
+                            "restore.log",
+                            "--shell-job",
+                            "--ext-unix-sk",
+                            "--tcp-established",
+                            "--link-remap",
+                            "--restore-detached",
+                            "--pidfile",
+                            str(pidfile),
+                        ],
+                    )
+                except BaseException:
+                    try:
+                        restored_pid = self._read_restored_pid(pidfile)
+                    except SnapshotRestoreError:
+                        pass
+                    else:
+                        self.cleanup(restored_pid)
+                    raise
+                restored_pid = self._read_restored_pid(pidfile)
+                if restored_pid != expected_root_pid:
+                    self.cleanup(restored_pid)
+                    raise SnapshotRestoreError(
+                        "restored PID does not match the captured process tree"
+                    )
+                return restored_pid
+            except BaseException:
+                for name in staged_remaps:
+                    (self.shm_dir / name).unlink(missing_ok=True)
+                raise
 
     def release(self, artifact: Path, host: str | None, port: int) -> None:
         if not 1 <= port <= 65535:
@@ -1020,16 +1081,23 @@ class LocalSnapshotTools:
             ) from error
         return oracle
 
-    def cleanup(self, root_pid: int, manifest: SnapshotManifest) -> None:
+    def cleanup(self, root_pid: int) -> None:
+        try:
+            os.kill(root_pid, 0)
+            session_id = os.getsid(root_pid)
+            process_group_id = os.getpgid(root_pid)
+        except ProcessLookupError:
+            return
+        if session_id != root_pid or process_group_id != root_pid:
+            raise SnapshotRestoreError(
+                "restored PID is not the live session and process-group root"
+            )
+        process_tree = set(self._tree_pids(root_pid))
         with suppress(ProcessLookupError):
             os.killpg(root_pid, signal.SIGTERM)
             time.sleep(0.5)
             os.killpg(root_pid, signal.SIGKILL)
-        remaining = set(self._cuda_pids()).intersection(manifest.process_tree)
-        for pid in remaining:
-            with suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-        still_present = set(self._cuda_pids()).intersection(manifest.process_tree)
+        still_present = set(self._cuda_pids()).intersection(process_tree)
         if still_present:
             raise SnapshotRestoreError(
                 f"CUDA processes survived cleanup: {sorted(still_present)}"

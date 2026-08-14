@@ -10,8 +10,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
+from vllm.v1.kv_offload.tiering.backpressure import (
+    BackpressurePolicy,
+)
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    SecondaryTierManager,
     TieringOffloadingMetrics,
     TransferJob,
 )
@@ -129,6 +133,37 @@ class TieringMetricsTracker:
         self._stats.increase_counter(
             TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
         )
+
+    def record_backpressure(
+        self,
+        tiers: list[SecondaryTierManager],
+        bp_policy: BackpressurePolicy,
+    ) -> None:
+        for i, tier in enumerate(tiers):
+            detector = tier.bp_detector
+            if detector is None:
+                continue
+            label = self.tier_label(i)
+            ema = detector.stats.get("store_latency_ema")
+            if ema is not None:
+                self._stats.set_gauge(
+                    TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA,
+                    ema,
+                    labelvalues=label,
+                )
+            stores_dropped, blocks_dropped = bp_policy.pop_stores_dropped(tier)
+            if stores_dropped > 0:
+                self._stats.increase_counter(
+                    TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED,
+                    stores_dropped,
+                    labelvalues=label,
+                )
+            if blocks_dropped > 0:
+                self._stats.increase_counter(
+                    TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED,
+                    blocks_dropped,
+                    labelvalues=label,
+                )
 
     def take_stats(self) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()

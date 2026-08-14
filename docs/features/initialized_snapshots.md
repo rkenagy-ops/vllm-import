@@ -52,6 +52,38 @@ container still requires a compatible host driver and kernel plus the CRIU
 privileges described above. Arm64 images do not include this experimental
 runtime.
 
+Run snapshot commands with `docker exec` inside a long-lived container. Restore
+hands the API server off as a detached process, so a one-shot container would
+stop that server when its PID 1 exits. This example also keeps the container
+filesystem and `/dev/shm` namespace stable for the lifetime of the artifact:
+
+```bash
+snapshot_root="$(pwd)/vllm-snapshots"
+install -d -m 0700 "${snapshot_root}"
+
+docker run --detach --name vllm-snapshot \
+  --gpus all \
+  --privileged \
+  --pid=host \
+  --ipc=host \
+  --network=host \
+  --mount "type=bind,source=${snapshot_root},target=/snapshots" \
+  --entrypoint sleep \
+  vllm/vllm-openai:latest infinity
+
+docker exec vllm-snapshot vllm snapshot create Qwen/Qwen3-0.6B \
+  --snapshot-dir /snapshots/qwen3-0.6b \
+  --revision c1899de289a04d12100db370d81485cdf75e47ca \
+  --dtype float16 \
+  --max-model-len 512
+
+docker exec vllm-snapshot vllm snapshot restore \
+  /snapshots/qwen3-0.6b --host 0.0.0.0 --port 8000
+```
+
+Keep that container and its mounts available while the snapshot is in use.
+Stop and remove it only after the restored API server is no longer needed.
+
 For wheel or source installations, install those dependencies separately and
 set `CRIU_CUDA_PLUGIN_DIR` to the directory containing `cuda_plugin.so`:
 

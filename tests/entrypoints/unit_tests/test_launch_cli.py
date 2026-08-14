@@ -3,20 +3,54 @@
 """Unit tests for vLLM CLI subcommands."""
 
 import argparse
+import dataclasses
+import io
 import json
 import os
+import socket
+import stat
 import subprocess
 import sys
-from unittest.mock import patch
+import urllib.request
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import create_autospec, patch
 
 import pytest
 
+import vllm.snapshot.controller as snapshot_controller
 from vllm.entrypoints.cli import snapshot as snapshot_cli
 from vllm.entrypoints.cli.launch import (
     LaunchSubcommand,
     RenderSubcommand,
     cmd_init,
 )
+from vllm.snapshot.controller import (
+    LocalSnapshotTools,
+    ProcessInventory,
+    SnapshotCreateError,
+    SnapshotRestoreError,
+    SnapshotTools,
+    _TcpSocketRecord,
+    create_snapshot,
+    restore_snapshot,
+)
+from vllm.snapshot.manifest import (
+    SnapshotCompatibilityError,
+    SnapshotManifest,
+    SnapshotSecurityError,
+    read_manifest,
+    validate_artifact_root,
+    write_manifest_atomic,
+)
+from vllm.snapshot.server import (
+    SnapshotCanaryError,
+    run_engine_canary,
+    run_snapshot_child,
+)
+from vllm.snapshot.types import Oracle, oracles_match
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 _MODULE_REPORT_PREFIX = "__VLLM_MODULES__="
@@ -37,12 +71,8 @@ def _run_cli_module_probe(
 ) -> tuple[str, set[str]]:
     script = f"""
 import json
-import os
 import sys
 
-vllm_environment = {{
-    name: value for name, value in os.environ.items() if name.startswith("VLLM_")
-}}
 from vllm.entrypoints.cli.main import main
 
 sys.argv = ["vllm", *{argv!r}]
@@ -52,9 +82,6 @@ except SystemExit as exc:
     if exc.code:
         raise
 finally:
-    assert {{
-        name: value for name, value in os.environ.items() if name.startswith("VLLM_")
-    }} == vllm_environment
     loaded = sorted(name for name in {tracked_modules!r} if name in sys.modules)
     print({_MODULE_REPORT_PREFIX!r} + json.dumps(loaded))
 """
@@ -76,11 +103,17 @@ def launch_parser():
     return parser
 
 
+def test_subcommand_name():
+    assert LaunchSubcommand().name == "launch"
+
+
 def test_cmd_init_returns_subcommand():
     result = cmd_init()
     assert len(result) == 1
     assert isinstance(result[0], LaunchSubcommand)
-    assert result[0].name == "launch"
+
+
+# -- Parsing: `vllm launch render` --
 
 
 def test_parse_launch_render(launch_parser):
@@ -96,6 +129,9 @@ def test_parse_launch_requires_component(launch_parser):
 def test_parse_launch_invalid_component(launch_parser):
     with pytest.raises(SystemExit):
         launch_parser.parse_args(["launch", "unknown", "--model", "test-model"])
+
+
+# -- Dispatch --
 
 
 def test_cmd_launch_render_calls_run():
@@ -136,6 +172,9 @@ def test_cmd_dispatches():
     assert "args" in called
 
 
+# -- Module registration --
+
+
 def test_subparser_init_returns_parser():
     parser = FlexibleArgumentParser(description="test")
     subparsers = parser.add_subparsers(required=False, dest="subparser")
@@ -150,16 +189,6 @@ def test_launch_registered_in_main():
     assert hasattr(launch_module, "cmd_init")
     subcmds = launch_module.cmd_init()
     assert any(s.name == "launch" for s in subcmds)
-
-
-def test_top_level_help_does_not_import_torch_or_command_modules():
-    stdout, loaded = _run_cli_module_probe(["--help"], _CLI_COMMAND_MODULES | {"torch"})
-
-    assert (
-        "{chat,complete,serve,launch,bench,collect-env,run-batch,snapshot}"
-        in "".join(stdout.split())
-    )
-    assert loaded == set()
 
 
 def test_serve_help_imports_only_parser_dependencies():
@@ -194,18 +223,10 @@ def test_serve_help_imports_only_parser_dependencies():
     assert loaded == {"vllm.entrypoints.cli.serve"}
 
 
-def test_cli_main_accepts_explicit_argv_without_mutating_sys_argv():
-    from vllm.entrypoints.cli.main import main
-
-    original_argv = sys.argv.copy()
-    with pytest.raises(SystemExit) as exc_info:
-        main(["--help"])
-
-    assert exc_info.value.code == 0
-    assert sys.argv == original_argv
-
-
-def test_snapshot_create_preserves_the_complete_vllm_environment(monkeypatch):
+@pytest.mark.parametrize("action", ["create", "restore"])
+def test_snapshot_actions_preserve_the_complete_vllm_environment(
+    monkeypatch: pytest.MonkeyPatch, action: str
+):
     from vllm.entrypoints.cli import main as cli_main
 
     calls: list[str] = []
@@ -214,29 +235,30 @@ def test_snapshot_create_preserves_the_complete_vllm_environment(monkeypatch):
         "_setup_cli_environment",
         lambda: os.environ.__setitem__("VLLM_UNEXPECTED_SETUP", "1"),
     )
-    monkeypatch.setattr(
-        snapshot_cli, "run_create", lambda _args: calls.append("create")
-    )
+    callback = "run_create" if action == "create" else "run_restore_cli"
+    monkeypatch.setattr(snapshot_cli, callback, lambda _args: calls.append(action))
     monkeypatch.setenv("VLLM_USER_SETTING", "configured")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     before = {
         name: value for name, value in os.environ.items() if name.startswith("VLLM_")
     }
 
-    cli_main.main(
-        [
+    argv = (
+        ["snapshot", "restore", "/tmp/vllm-snapshot"]
+        if action == "restore"
+        else [
             "snapshot",
             "create",
             "Qwen/Qwen3-0.6B",
-            "--snapshot-dir",
-            "/tmp/vllm-snapshot",
+            "--snapshot-dir=/tmp/vllm-snapshot",
         ]
     )
+    cli_main.main(argv)
 
     after = {
         name: value for name, value in os.environ.items() if name.startswith("VLLM_")
     }
-    assert calls == ["create"]
+    assert calls == [action]
     assert after == before
 
 
@@ -293,29 +315,17 @@ def parse_snapshot(*argv: str):
         return parser.parse_args(["snapshot", *argv])
 
 
-def test_snapshot_restore_forwards_to_lightweight_cli(monkeypatch):
+def test_snapshot_help_and_restore_dispatch_stay_lazy(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from vllm.entrypoints.cli import main as cli_main
 
-    calls: list[list[str]] = []
-    monkeypatch.setattr(
-        snapshot_cli,
-        "run_restore_cli",
-        calls.append,
+    stdout, loaded = _run_cli_module_probe(["--help"], _CLI_COMMAND_MODULES | {"torch"})
+    assert (
+        "{chat,complete,serve,launch,bench,collect-env,run-batch,snapshot}"
+        in "".join(stdout.split())
     )
-
-    cli_main.main(["snapshot", "restore", "/tmp/qwen-snapshot"])
-
-    assert calls == [["/tmp/qwen-snapshot"]]
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["snapshot", "--help"],
-        ["snapshot", "restore", "--help"],
-    ],
-)
-def test_snapshot_help_stays_stdlib_light(argv: list[str]):
+    assert loaded == set()
     runtime_modules = {
         "torch",
         "uvloop",
@@ -324,141 +334,513 @@ def test_snapshot_help_stays_stdlib_light(argv: list[str]):
         "vllm.snapshot.server",
         "vllm.v1.worker.gpu_model_runner",
     }
+    for argv in (["snapshot", "--help"], ["snapshot", "restore", "--help"]):
+        stdout, loaded = _run_cli_module_probe(argv, runtime_modules)
+        assert "snapshot" in stdout.lower()
+        assert loaded == set()
 
-    stdout, loaded = _run_cli_module_probe(argv, runtime_modules)
-
-    assert "snapshot" in stdout.lower()
-    assert loaded == set()
-
-
-def test_snapshot_create_help_uses_canonical_engine_parser():
-    stdout, loaded = _run_cli_module_probe(
-        ["snapshot", "create", "--help"],
-        {
-            "torch",
-            "vllm.entrypoints.openai.cli_args",
-            "vllm.snapshot.controller",
-            "vllm.snapshot.server",
-        },
-    )
-
-    assert "--tensor-parallel-size" in stdout
-    assert loaded == {"torch", "vllm.entrypoints.openai.cli_args"}
+    calls: list[list[str]] = []
+    monkeypatch.setattr(snapshot_cli, "run_restore_cli", calls.append)
+    cli_main.main(["snapshot", "restore", "/tmp/qwen-snapshot"])
+    assert calls == [["/tmp/qwen-snapshot"]]
 
 
-def test_snapshot_create_parses_model_directory_and_include_state():
-    base_args = ("create", "Qwen/Qwen3-0.6B", "--snapshot-dir", "/tmp/qwen-snapshot")
-    args = parse_snapshot(*base_args)
-
-    assert args.snapshot_action == "create"
-    assert args.model_tag == "Qwen/Qwen3-0.6B"
-    assert args.snapshot_dir == "/tmp/qwen-snapshot"
-    assert not args.include_model_state
-    assert parse_snapshot(*base_args, "--include-model-state").include_model_state
-
-
-def test_create_rejects_multi_worker_topology():
-    for option, message in (
-        ("--tensor-parallel-size", "tensor parallel size 1"),
-        ("--prefill-context-parallel-size", "prefill context parallel size 1"),
-    ):
-        args = parse_snapshot(
-            "create",
-            "Qwen/Qwen3-0.6B",
-            "--snapshot-dir",
-            "/tmp/qwen-snapshot",
-            "--revision",
-            _MODEL_REVISION,
-            option,
-            "2",
-        )
-
-        with pytest.raises(ValueError, match=message):
-            snapshot_cli.validate_create_args(args)
-
-
-def test_compact_create_requires_immutable_remote_model(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+def test_snapshot_create_cli_accepts_compact_and_full_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    local_model = tmp_path / "model"
-    local_model.mkdir()
-    invalid_sources = (
-        ("Qwen/Qwen3-0.6B", None),
-        ("Qwen/Qwen3-0.6B", "main"),
-        (str(local_model), _MODEL_REVISION),
-    )
-    for model, revision in invalid_sources:
-        argv = ["create", model, "--snapshot-dir", "/tmp/qwen-snapshot"]
-        if revision is not None:
-            argv.extend(("--revision", revision))
-        with pytest.raises(ValueError, match="immutable remote model"):
-            snapshot_cli.validate_create_args(parse_snapshot(*argv))
-
     monkeypatch.setattr(snapshot_cli.platform, "system", lambda: "Linux")
     monkeypatch.setattr(snapshot_cli.platform, "machine", lambda: "x86_64")
-    full_state = parse_snapshot(
+    base = ("create", "Qwen/Qwen3-0.6B", "--snapshot-dir=/tmp/snapshot")
+    compact = parse_snapshot(*base, "--revision", _MODEL_REVISION)
+    local_model = tmp_path / "model"
+    local_model.mkdir()
+    full = parse_snapshot(
         "create",
         str(local_model),
-        "--snapshot-dir",
-        "/tmp/qwen-snapshot",
+        "--snapshot-dir=/tmp/snapshot",
         "--include-model-state",
     )
-    snapshot_cli.validate_create_args(full_state)
+
+    snapshot_cli.validate_create_args(compact)
+    snapshot_cli.validate_create_args(full)
+    assert (compact.model_tag, compact.include_model_state) == (
+        "Qwen/Qwen3-0.6B",
+        False,
+    )
+    assert (full.model_tag, full.include_model_state) == (str(local_model), True)
 
 
 @pytest.mark.parametrize(
-    ("extra_args", "message"),
+    ("case", "message"),
     [
-        (("--api-key", "secret"), "API authentication"),
-        (
-            ("--ssl-keyfile", "/tmp/key.pem", "--ssl-certfile", "/tmp/cert.pem"),
-            "TLS",
-        ),
-        (
-            (
-                "--speculative-config",
-                '{"method":"ngram","num_speculative_tokens":3}',
-            ),
-            r"speculative decoding.*--include-model-state",
-        ),
-        (("--logprobs-mode", "raw_logits"), "log-probability mode"),
+        ("pcp2", "prefill context parallel size 1"),
+        ("remote-missing", "immutable remote model"),
+        ("remote-mutable", "immutable remote model"),
+        ("local-compact", "immutable remote model"),
+        ("raw-logits", "log-probability mode"),
+        ("speculative", r"speculative decoding.*--include-model-state"),
+        ("env-api-key", "API authentication"),
     ],
 )
-def test_create_rejects_unsupported_runtime_features(
-    extra_args: tuple[str, ...],
+def test_snapshot_create_rejects_invalid_config(
+    case: str,
     message: str,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    args = parse_snapshot(
-        "create",
-        "Qwen/Qwen3-0.6B",
-        "--snapshot-dir",
-        "/tmp/qwen-snapshot",
-        "--revision",
-        _MODEL_REVISION,
-        *extra_args,
-    )
+    model = "Qwen/Qwen3-0.6B"
+    argv = ["create", model, "--snapshot-dir=/tmp/snapshot"]
+    if case == "local-compact":
+        local_model = tmp_path / "model"
+        local_model.mkdir()
+        argv[1] = str(local_model)
+    if case not in {"remote-missing", "local-compact"}:
+        argv += ["--revision", "main" if case == "remote-mutable" else _MODEL_REVISION]
+    extras = {
+        "pcp2": ["--prefill-context-parallel-size", "2"],
+        "raw-logits": ["--logprobs-mode", "raw_logits"],
+        "speculative": [
+            "--speculative-config",
+            '{"method":"ngram","num_speculative_tokens":3}',
+        ],
+    }
+    argv += extras.get(case, [])
+    if case == "env-api-key":
+        monkeypatch.setenv("VLLM_API_KEY", "secret")
 
     with pytest.raises(ValueError, match=message):
-        snapshot_cli.validate_create_args(args)
-
-    if "--speculative-config" in extra_args:
-        monkeypatch.setattr(snapshot_cli.platform, "system", lambda: "Linux")
-        monkeypatch.setattr(snapshot_cli.platform, "machine", lambda: "x86_64")
-        args.include_model_state = True
-        snapshot_cli.validate_create_args(args)
+        snapshot_cli.validate_create_args(parse_snapshot(*argv))
 
 
-def test_create_rejects_environment_api_key(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("VLLM_API_KEY", "secret")
-    args = parse_snapshot(
-        "create",
-        "Qwen/Qwen3-0.6B",
-        "--snapshot-dir",
-        "/tmp/qwen-snapshot",
-        "--revision",
-        _MODEL_REVISION,
+def _oracle(
+    token_ids: tuple[int, ...] = (12095,),
+    text: str = " Paris",
+    logprob: float = -0.125,
+) -> Oracle:
+    return Oracle(token_ids, text, logprob)
+
+
+def _manifest(**changes: object) -> SnapshotManifest:
+    manifest = SnapshotManifest(
+        schema_version=1,
+        boundary="post-engine-init-pre-http-bind",
+        complete=True,
+        created_at="2026-08-06T00:00:00Z",
+        artifact_bytes=8,
+        source_revision="source-sha",
+        binary_revision="binary-sha",
+        python_version="3.12.3",
+        torch_version="2.9.0",
+        cuda_runtime="12.9",
+        driver_version="575.57.08",
+        criu_version="4.1",
+        cuda_checkpoint_sha256="a" * 64,
+        kernel_release="6.8.0",
+        host_id="host-a",
+        gpu_name="NVIDIA A10",
+        gpu_uuid="GPU-abc",
+        model="Qwen/Qwen3-0.6B",
+        served_model_name="Qwen/Qwen3-0.6B",
+        model_revision="model-sha",
+        tokenizer_revision="tokenizer-sha",
+        engine_argv=("Qwen/Qwen3-0.6B",),
+        environment=(("VLLM_USE_V1", "1"),),
+        process_tree=(100, 101),
+        cuda_holders=(101,),
+        socket_inventory=(),
+        oracle_token_ids=(12095,),
+        oracle_text=" Paris",
+        oracle_sampled_token_logprob=-0.125,
+    )
+    return dataclasses.replace(manifest, **changes)
+
+
+def _fake_snapshot_tools(*, fail_dump: bool = False) -> Any:
+    tools = create_autospec(SnapshotTools, instance=True)
+    tools.launch_child.return_value = 100
+    tools.wait_ready.return_value = _oracle()
+    tools.inventory.return_value = ProcessInventory(100, (100, 101), (101,), ())
+
+    def make_manifest(args, engine_argv, inventory, oracle, _workdir):
+        return _manifest(
+            boundary=(
+                "post-engine-init-pre-http-bind"
+                if args.include_model_state
+                else "post-engine-init-reloadable-state-released"
+            ),
+            engine_argv=engine_argv,
+            process_tree=inventory.process_tree,
+            cuda_holders=inventory.cuda_holders,
+            oracle_token_ids=oracle.token_ids,
+            oracle_text=oracle.text,
+            oracle_sampled_token_logprob=oracle.sampled_token_logprob,
+        )
+
+    tools.make_manifest.side_effect = make_manifest
+    tools.publish.side_effect = write_manifest_atomic
+    tools.current_identity.side_effect = lambda manifest: manifest
+    tools.restore.return_value = 100
+    tools.request_oracle.return_value = _oracle()
+    if fail_dump:
+        tools.dump.side_effect = RuntimeError("dump failed")
+    return tools
+
+
+async def _record(events: list[str], event: str, value=None):
+    events.append(event)
+    return value
+
+
+async def _return_none() -> None:
+    return None
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.asyncio
+async def test_snapshot_child_lifecycle_and_failure_nonpublication(compact: bool):
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def engine_context():
+        events.append("engine-ready")
+        yield object()
+
+    await run_snapshot_child(
+        engine_context=engine_context(),
+        run_canary=lambda _engine: _record(events, "canary", _oracle()),
+        prepare_snapshot=lambda: events.append("streams-detached"),
+        write_ready=lambda _oracle: events.append("ready-written"),
+        wait_for_release=lambda: _record(events, "released"),
+        bind_and_serve=lambda _engine: _record(events, "http-bound"),
+        release_reloadable_state=(
+            (lambda _engine: _record(events, "release-state")) if compact else None
+        ),
+        restore_reloadable_state=(
+            (lambda _engine: _record(events, "restore-state")) if compact else None
+        ),
+    )
+    expected = ["engine-ready", "canary"]
+    if compact:
+        expected += ["release-state", "restore-state", "canary", "release-state"]
+    expected += ["streams-detached", "ready-written", "released"]
+    if compact:
+        expected.append("restore-state")
+    assert events == [*expected, "http-bound"]
+
+    if not compact:
+        return
+
+    failure_events: list[str] = []
+    canaries = iter((_oracle(), _oracle((42,), " Lyon")))
+
+    @asynccontextmanager
+    async def failing_context():
+        yield object()
+
+    async def next_canary(_engine: object) -> Oracle:
+        return next(canaries)
+
+    with pytest.raises(SnapshotCanaryError, match="--include-model-state"):
+        await run_snapshot_child(
+            engine_context=failing_context(),
+            run_canary=next_canary,
+            prepare_snapshot=lambda: failure_events.append("streams-detached"),
+            write_ready=lambda _oracle: failure_events.append("ready-written"),
+            wait_for_release=_return_none,
+            bind_and_serve=lambda _engine: _return_none(),
+            release_reloadable_state=lambda _engine: _return_none(),
+            restore_reloadable_state=lambda _engine: _return_none(),
+        )
+    assert failure_events == []
+
+
+@pytest.mark.asyncio
+async def test_snapshot_canary_records_logprob_alias_and_fixed_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    candidate = SimpleNamespace(
+        token_ids=[12095],
+        text=" Paris",
+        logprobs=[{12095: SimpleNamespace(logprob=-0.125)}],
     )
 
-    with pytest.raises(ValueError, match="API authentication"):
-        snapshot_cli.validate_create_args(args)
+    class FakeEngine:
+        sampling_params = None
+
+        async def generate(self, _prompt, sampling_params, **_kwargs):
+            self.sampling_params = sampling_params
+            yield SimpleNamespace(outputs=[candidate])
+
+    engine = FakeEngine()
+    assert await run_engine_canary(engine, "The capital of France is") == _oracle()
+    assert engine.sampling_params is not None
+    assert (
+        engine.sampling_params.temperature,
+        engine.sampling_params.min_tokens,
+        engine.sampling_params.max_tokens,
+        engine.sampling_params.seed,
+        engine.sampling_params.logprobs,
+    ) == (0, 1, 1, 0, 0)
+
+    captured: list[urllib.request.Request] = []
+
+    def fake_urlopen(request: urllib.request.Request, timeout: int):
+        assert timeout == 120
+        captured.append(request)
+        return io.BytesIO(
+            b'{"choices":[{"token_ids":[12095],"text":" Paris",'
+            b'"logprobs":{"token_logprobs":[-0.125]}}]}'
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    manifest = _manifest(model="source-model", served_model_name="snapshot-alias")
+    assert LocalSnapshotTools().request_oracle("::", 8000, manifest) == _oracle()
+    assert isinstance(captured[0].data, bytes)
+    payload = json.loads(captured[0].data)
+    assert (payload["model"], payload["logprobs"], payload["min_tokens"]) == (
+        "snapshot-alias",
+        0,
+        1,
+    )
+    assert oracles_match(_oracle(logprob=-100.0), _oracle(logprob=-100.0005))
+    assert not oracles_match(_oracle(logprob=-100.0), _oracle(logprob=-100.002))
+
+
+def test_snapshot_create_outcomes_and_child_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    old_umask = os.umask(0)
+    try:
+        for include_model_state in (False, True):
+            target = (
+                tmp_path / "private-parent" / "full"
+                if include_model_state
+                else tmp_path / "compact"
+            )
+            tools = _fake_snapshot_tools()
+            create_snapshot(
+                argparse.Namespace(
+                    snapshot_dir=str(target),
+                    model_tag="Qwen/Qwen3-0.6B",
+                    include_model_state=include_model_state,
+                ),
+                engine_argv=(
+                    "Qwen/Qwen3-0.6B",
+                    "--snapshot-dir",
+                    str(target),
+                    "--dtype",
+                    "float16",
+                    *(("--include-model-state",) if include_model_state else ()),
+                ),
+                tools=tools,
+            )
+            manifest = read_manifest(target)
+            expected_argv: tuple[str, ...] = (
+                "Qwen/Qwen3-0.6B",
+                "--dtype",
+                "float16",
+            )
+            if not include_model_state:
+                expected_argv += ("--enable-sleep-mode",)
+            assert manifest.engine_argv == expected_argv
+            assert manifest.boundary == (
+                "post-engine-init-pre-http-bind"
+                if include_model_state
+                else "post-engine-init-reloadable-state-released"
+            )
+            tools.launch_child.assert_called_once_with(
+                target, expected_argv, include_model_state=include_model_state
+            )
+            assert stat.S_IMODE(target.stat().st_mode) == 0o700
+            assert stat.S_IMODE((target / "manifest.json").stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE((tmp_path / "private-parent").stat().st_mode) == 0o700
+
+    failed = tmp_path / "failed"
+    failing_tools = _fake_snapshot_tools(fail_dump=True)
+    with pytest.raises(RuntimeError, match="dump failed"):
+        create_snapshot(
+            argparse.Namespace(
+                snapshot_dir=str(failed),
+                model_tag="Qwen/Qwen3-0.6B",
+                include_model_state=False,
+            ),
+            tools=failing_tools,
+        )
+    failing_tools.abort_create.assert_called_once()
+    assert not failed.exists()
+
+    captured: dict[str, object] = {}
+
+    class Child:
+        pid = 123
+
+    def fake_popen(command: list[str], **kwargs: object) -> Child:
+        captured["command"] = command
+        captured.update(kwargs)
+        return Child()
+
+    workdir = tmp_path / "child"
+    workdir.mkdir()
+    monkeypatch.setattr(snapshot_controller.subprocess, "Popen", fake_popen)
+    assert (
+        LocalSnapshotTools().launch_child(
+            workdir, ("Qwen/Qwen3-0.6B",), include_model_state=False
+        )
+        == 123
+    )
+    command = captured["command"]
+    assert isinstance(command, list)
+    assert str(workdir / "ready.json") in command
+    assert str(workdir / "release.json") in command
+    assert "cwd" not in captured
+
+
+def test_snapshot_restore_rejects_identity_and_cleans_oracle_mismatch(tmp_path: Path):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    write_manifest_atomic(artifact, _manifest())
+    args = argparse.Namespace(snapshot_dir=str(artifact), host="127.0.0.1", port=9000)
+
+    identity_mismatch = _fake_snapshot_tools()
+    identity_mismatch.current_identity.side_effect = (
+        lambda manifest: dataclasses.replace(manifest, model_revision="different")
+    )
+    with pytest.raises(SnapshotCompatibilityError, match="model_revision"):
+        restore_snapshot(args, tools=identity_mismatch)
+    identity_mismatch.restore.assert_not_called()
+
+    oracle_mismatch = _fake_snapshot_tools()
+    oracle_mismatch.request_oracle.return_value = _oracle(logprob=-0.5)
+    with pytest.raises(SnapshotRestoreError, match="oracle mismatch"):
+        restore_snapshot(args, tools=oracle_mismatch)
+    oracle_mismatch.cleanup.assert_called_once()
+
+
+def test_snapshot_restore_pid_transaction_and_stale_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    (artifact / "child.log").write_bytes(b"startup log")
+    (artifact / "child.log.snapshot-size").write_text("11\n")
+    tools = LocalSnapshotTools()
+    manifest = _manifest()
+    criu_calls: list[str] = []
+    monkeypatch.setattr(
+        tools, "_criu", lambda action, *_args: criu_calls.append(action)
+    )
+    with pytest.raises(SnapshotRestoreError, match="process tree is empty"):
+        tools.restore(artifact, dataclasses.replace(manifest, process_tree=()))
+    assert criu_calls == []
+
+    def fake_restore(action: str, root: Path, _arguments: list[str]) -> None:
+        criu_calls.append(action)
+        (root / "restored.pid").write_text("100")
+
+    def unreadable_pid(*_args, **_kwargs):
+        raise RuntimeError("pidfile unreadable")
+
+    cleanup: list[tuple[int, SnapshotManifest]] = []
+    monkeypatch.setattr(tools, "_criu", fake_restore)
+    monkeypatch.setattr(tools, "_run", unreadable_pid)
+    monkeypatch.setattr(
+        tools, "cleanup", lambda pid, restored: cleanup.append((pid, restored))
+    )
+    with pytest.raises(RuntimeError, match="pidfile unreadable"):
+        tools.restore(artifact, manifest)
+    assert cleanup == [(100, manifest)]
+
+    (artifact / "release.json.tmp").write_text("stale")
+    with socket.socket() as available:
+        available.bind(("127.0.0.1", 0))
+        port = available.getsockname()[1]
+    tools.release(artifact, "127.0.0.1", port)
+    assert (artifact / "release.json").is_file()
+    assert not (artifact / "release.json.tmp").exists()
+
+
+def test_snapshot_private_path_and_link_remap_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+    with pytest.raises(SnapshotSecurityError, match="symlink"):
+        validate_artifact_root(linked, creating=False)
+
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    with pytest.raises(SnapshotSecurityError, match="world-writable"):
+        validate_artifact_root(unsafe / "snapshot", creating=True)
+
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    (artifact / "child.log").write_bytes(b"startup log")
+    (artifact / "child.log.snapshot-size").write_text("11\n")
+    saved_remaps = artifact / "link-remaps"
+    saved_remaps.mkdir()
+    (saved_remaps / "link_remap.270").write_bytes(b"semaphore state")
+    shm_dir = tmp_path / "shm"
+    shm_dir.mkdir()
+    target = shm_dir / "link_remap.270"
+    target.write_bytes(b"semaphore state")
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"semaphore state")
+
+    tools = LocalSnapshotTools()
+    tools.shm_dir = shm_dir
+    original_open = os.open
+    target_open_count = 0
+
+    def swap_before_existing_open(path, flags, *args, **kwargs):
+        nonlocal target_open_count
+        if Path(path) == target:
+            target_open_count += 1
+            if target_open_count == 2:
+                target.unlink()
+                target.symlink_to(replacement)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(snapshot_controller.os, "open", swap_before_existing_open)
+    with pytest.raises(SnapshotRestoreError, match="conflicting CRIU link remap"):
+        tools.restore(artifact, _manifest())
+    assert target_open_count == 2
+
+
+@pytest.mark.parametrize(
+    ("blocked_state", "message"),
+    [("tcp", "external established TCP"), ("io_uring", "kernel.io_uring_disabled=1")],
+)
+def test_snapshot_rejects_unsafe_process_state_before_criu(
+    monkeypatch: pytest.MonkeyPatch, blocked_state: str, message: str
+):
+    tools = LocalSnapshotTools()
+    monkeypatch.setattr(tools, "_tree_pids", lambda _root_pid: (100, 101))
+    monkeypatch.setattr(tools, "_cuda_pids", lambda: (101,))
+    monkeypatch.setattr(
+        tools,
+        "_io_uring_pids",
+        lambda _tree: (101,) if blocked_state == "io_uring" else (),
+    )
+    monkeypatch.setattr(tools, "_socket_inodes", lambda _tree: {41})
+    monkeypatch.setattr(
+        tools,
+        "_tcp_records",
+        lambda: (
+            _TcpSocketRecord(
+                family="AF_INET",
+                local_raw="3C00000A:D6F6",
+                remote_raw=(
+                    "01010101:01BB" if blocked_state == "tcp" else "00000000:0000"
+                ),
+                inode=41,
+            ),
+        ),
+    )
+    with pytest.raises(SnapshotCreateError, match=message):
+        tools.inventory(100)

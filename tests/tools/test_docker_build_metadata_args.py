@@ -169,6 +169,10 @@ def test_runtime_image_embeds_initialized_snapshot_dependencies() -> None:
     ):
         assert expected in dockerfile
 
+    assert dockerfile.index("cuda-checkpoint --help") < dockerfile.index(
+        "apt-get purge -y --auto-remove ${snapshot_build_deps}"
+    )
+
 
 def test_rocm_ci_base_bake_embeds_content_hash_label() -> None:
     bake_file = (REPO_ROOT / "docker" / "docker-bake-rocm.hcl").read_text()

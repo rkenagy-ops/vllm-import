@@ -718,13 +718,13 @@ RUN if [ "${TARGETPLATFORM}" = "linux/amd64" ]; then \
             /usr/share/doc/cuda-checkpoint-helper/main.c; \
         install -D -m 0644 "${snapshot_build_dir}/DYNAMO-LICENSE" \
             /usr/share/doc/cuda-checkpoint-helper/LICENSE; \
-        apt-get purge -y --auto-remove ${snapshot_build_deps}; \
         criu --version; \
         ln -s /usr/local/cuda/lib64/stubs/libcuda.so \
             "${snapshot_build_dir}/libcuda.so.1"; \
         LD_LIBRARY_PATH="${snapshot_build_dir}" \
             cuda-checkpoint --help | grep -q -- "--action"; \
         test -x /usr/local/lib/criu/cuda_plugin.so; \
+        apt-get purge -y --auto-remove ${snapshot_build_deps}; \
         rm -rf "${snapshot_build_dir}"; \
         rm -rf /var/lib/apt/lists/*; \
     else \

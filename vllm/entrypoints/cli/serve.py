@@ -28,6 +28,25 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
   Use `--help=all` to show all available flags at once.
 """
 
+_SERVE_CONFIG_GROUPS = (
+    "Frontend",
+    "ModelConfig",
+    "LoadConfig",
+    "AttentionConfig",
+    "MambaConfig",
+    "StructuredOutputsConfig",
+    "ParallelConfig",
+    "CacheConfig",
+    "OffloadConfig",
+    "MultiModalConfig",
+    "LoRAConfig",
+    "ObservabilityConfig",
+    "SchedulerConfig",
+    "CompilationConfig",
+    "KernelConfig",
+    "VllmConfig",
+)
+
 
 class ServeSubcommand(CLISubcommand):
     """The `serve` subcommand for the vLLM CLI."""
@@ -179,7 +198,11 @@ class ServeSubcommand(CLISubcommand):
             from vllm.entrypoints.openai.cli_args import make_arg_parser
 
             serve_parser = make_arg_parser(serve_parser)
-        serve_parser.epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)
+        epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)
+        if plain_help:
+            groups = "\n".join(f"  {group}" for group in _SERVE_CONFIG_GROUPS)
+            epilog = f"Config Groups:\n{groups}\n\n{epilog}"
+        serve_parser.epilog = epilog
         return serve_parser
 
 

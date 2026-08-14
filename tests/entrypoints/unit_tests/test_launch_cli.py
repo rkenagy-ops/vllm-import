@@ -199,6 +199,8 @@ def test_serve_help_imports_only_parser_dependencies():
         "uvloop",
         "vllm.entrypoints.openai.cli_args",
         "vllm.entrypoints.openai.api_server",
+        "vllm.config",
+        "vllm.engine.arg_utils",
         "vllm.v1.executor.multiproc_executor",
         "vllm.v1.executor.uniproc_executor",
         "vllm.v1.metrics",
@@ -209,7 +211,26 @@ def test_serve_help_imports_only_parser_dependencies():
     )
 
     assert "Launch a local OpenAI-compatible API server" in stdout
-    assert "Config Groups:" not in stdout
+    assert "Config Groups:" in stdout
+    for group in (
+        "Frontend",
+        "ModelConfig",
+        "LoadConfig",
+        "AttentionConfig",
+        "MambaConfig",
+        "StructuredOutputsConfig",
+        "ParallelConfig",
+        "CacheConfig",
+        "OffloadConfig",
+        "MultiModalConfig",
+        "LoRAConfig",
+        "ObservabilityConfig",
+        "SchedulerConfig",
+        "CompilationConfig",
+        "KernelConfig",
+        "VllmConfig",
+    ):
+        assert group in stdout
     for argument in (
         "model_tag",
         "--headless",
@@ -823,6 +844,49 @@ def test_snapshot_restore_rejects_identity_and_manages_pinned_lifecycle(tmp_path
     ) as caught:
         restore_snapshot(args, tools=failed_cleanup)
     assert caught.value.__cause__ is primary
+
+
+def test_snapshot_identity_ignores_an_unrelated_enclosing_git_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    package = tmp_path / "outer" / ".venv" / "site-packages" / "vllm"
+    package.mkdir(parents=True)
+    origin = package / "__init__.py"
+    origin.write_text("")
+    tools = LocalSnapshotTools()
+
+    monkeypatch.setattr(
+        snapshot_controller.importlib.util,
+        "find_spec",
+        lambda _name: SimpleNamespace(origin=str(origin)),
+    )
+    monkeypatch.setattr(tools, "_binary_revision", lambda: "wheel-version")
+    monkeypatch.setattr(tools, "_gpu_identity", lambda: ("gpu", "uuid", "driver"))
+    monkeypatch.setattr(tools, "_torch_identity", lambda: ("torch", "cuda"))
+    monkeypatch.setattr(tools, "_version", lambda _command: "criu")
+    monkeypatch.setattr(tools, "_sha256", lambda _path: "sha256")
+    monkeypatch.setattr(tools, "_environment_identity", lambda: ())
+    read_text = Path.read_text
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path, *args, **kwargs: (
+            "machine-id"
+            if path == Path("/etc/machine-id")
+            else read_text(path, *args, **kwargs)
+        ),
+    )
+
+    def git(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "ls-files" in command:
+            raise subprocess.CalledProcessError(1, command)
+        output = "" if "status" in command else "unrelated-sha\n"
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(tools, "_run", git)
+    identity = tools.current_identity(_manifest())
+
+    assert identity.source_revision == "wheel-version"
 
 
 @pytest.mark.parametrize(

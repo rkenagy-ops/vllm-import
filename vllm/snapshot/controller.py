@@ -749,8 +749,21 @@ class LocalSnapshotTools:
         vllm_spec = importlib.util.find_spec("vllm")
         if vllm_spec is None or vllm_spec.origin is None:
             return self._binary_revision()
-        source_root = Path(vllm_spec.origin).resolve().parents[1]
+        source_path = Path(vllm_spec.origin).resolve()
+        source_root = source_path.parents[1]
         try:
+            self._run(
+                [
+                    "git",
+                    "-C",
+                    str(source_root),
+                    "ls-files",
+                    "--error-unmatch",
+                    "--",
+                    str(source_path.relative_to(source_root)),
+                ],
+                timeout=10,
+            )
             dirty = self._run(
                 [
                     "git",

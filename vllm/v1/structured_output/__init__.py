@@ -31,6 +31,12 @@ else:
 
 logger = init_logger(__name__)
 
+_INKLING_STRUCTURED_OUTPUT_STOP_TOKENS = (
+    "<|content_model_end_sampling|>",
+    "<|end_message|>",
+    "<|begin_of_text|>",
+)
+
 
 class StructuredOutputManager:
     """Engine-level manager for structured output requests."""
@@ -184,11 +190,12 @@ class StructuredOutputManager:
         try:
             request_type, grammar_spec = struct_request.structured_output_key
             assert self.backend is not None
-            stop_token_ids = (
-                request.sampling_params.all_stop_token_ids
-                if request.sampling_params is not None
-                else None
-            )
+            if request.sampling_params is not None:
+                stop_token_ids = self._structured_output_stop_token_ids(
+                    request.sampling_params.all_stop_token_ids
+                )
+            else:
+                stop_token_ids = None
             return self.backend.compile_grammar(
                 request_type, grammar_spec, stop_token_ids=stop_token_ids
             )
@@ -197,6 +204,21 @@ class StructuredOutputManager:
                 "Failed to compile grammar for request %s", request.request_id
             )
             raise
+
+    def _structured_output_stop_token_ids(self, stop_token_ids: set[int]) -> set[int]:
+        if self.vllm_config.structured_outputs_config.reasoning_parser != "inkling":
+            return stop_token_ids
+
+        vocab = self.tokenizer.get_vocab()
+        inkling_stop_token_ids = [
+            token_id
+            for token in _INKLING_STRUCTURED_OUTPUT_STOP_TOKENS
+            if (token_id := vocab.get(token)) is not None
+        ]
+        if not inkling_stop_token_ids:
+            return stop_token_ids
+
+        return stop_token_ids | set(inkling_stop_token_ids)
 
     def _fill_bitmasks(
         self, batch: Iterable[tuple[StructuredOutputGrammar, int, bool]]

@@ -15,7 +15,7 @@ configuration on the same machine. It is not a portable model artifact.
 Snapshots currently require all of the following:
 
 - Linux on x86-64 with one NVIDIA GPU.
-- Tensor, pipeline, and data parallel size 1.
+- Tensor, pipeline, data, and prefill-context parallel size 1.
 - One plaintext TCP HTTP API server without built-in API authentication,
   custom middleware, TLS, or a Unix domain socket.
 - No established TCP connections to a peer outside the captured process tree.

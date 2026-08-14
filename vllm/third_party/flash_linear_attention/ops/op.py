@@ -25,6 +25,31 @@ else:
     log2 = tl.log2
 
 
+@triton.jit
+def _round_if_bf16(x, input_dtype: tl.constexpr):
+    if input_dtype == tl.bfloat16:
+        x = x.to(tl.bfloat16)
+    return x.to(tl.float32)
+
+
+@triton.jit
+def l2norm_with_rounding(x, eps: tl.constexpr, axis: tl.constexpr):
+    input_dtype: tl.constexpr = x.dtype
+    x_f32 = x.to(tl.float32)
+    square = _round_if_bf16(x_f32 * x_f32, input_dtype)
+    square_sum = _round_if_bf16(
+        tl.sum(square, axis=axis, keep_dims=True), input_dtype
+    )
+    norm_square = _round_if_bf16(square_sum + eps, input_dtype)
+    inverse_norm = _round_if_bf16(tl.rsqrt(norm_square), input_dtype)
+    return _round_if_bf16(x_f32 * inverse_norm, input_dtype)
+
+
+@triton.jit
+def sigmoid_with_rounding(x):
+    return _round_if_bf16(tl.sigmoid(x.to(tl.float32)), x.dtype)
+
+
 if not is_gather_supported:
 
     @triton.jit

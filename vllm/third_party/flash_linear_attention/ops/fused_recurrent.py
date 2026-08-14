@@ -12,7 +12,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-from .op import exp, log
+from .op import exp, l2norm_with_rounding, log
 
 
 @triton.heuristics(
@@ -310,13 +310,15 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     q_off = i_h * K + o_k
     k_off = (H * K) + i_h * K + o_k
     v_off = (2 * H * K) + i_hv * V + o_v
-    b_q = tl.load(p_mixed + q_off, mask=mask_k, other=0).to(tl.float32)
-    b_k = tl.load(p_mixed + k_off, mask=mask_k, other=0).to(tl.float32)
+    b_q = tl.load(p_mixed + q_off, mask=mask_k, other=0)
+    b_k = tl.load(p_mixed + k_off, mask=mask_k, other=0)
     b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0).to(tl.float32)
 
     if USE_QK_L2NORM_IN_KERNEL:
-        b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
-        b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+        b_q = l2norm_with_rounding(b_q, 1e-6, axis=0)
+        b_k = l2norm_with_rounding(b_k, 1e-6, axis=0)
+    b_q = b_q.to(tl.float32)
+    b_k = b_k.to(tl.float32)
     b_q = b_q * scale
 
     a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)

@@ -867,6 +867,9 @@ class LocalSnapshotTools:
         )
 
     def restore(self, artifact: Path, manifest: SnapshotManifest) -> int:
+        if not manifest.process_tree:
+            raise SnapshotRestoreError("captured process tree is empty")
+        expected_root_pid = manifest.process_tree[0]
         release = artifact / "release.json"
         release.unlink(missing_ok=True)
         pidfile = artifact / "restored.pid"
@@ -890,7 +893,6 @@ class LocalSnapshotTools:
                 str(pidfile),
             ],
         )
-        expected_root_pid = manifest.process_tree[0]
         try:
             restored_pid = int(
                 self._run([*self._privileged(), "cat", str(pidfile)]).stdout

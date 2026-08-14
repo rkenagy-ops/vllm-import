@@ -165,6 +165,7 @@ def test_runtime_image_embeds_initialized_snapshot_dependencies() -> None:
         "CRIU_CUDA_PLUGIN_DIR=/usr/local/lib/criu",
         "criu --version",
         "cuda-checkpoint --help",
+        "apt-get purge -y --auto-remove ${snapshot_build_deps}",
     ):
         assert expected in dockerfile
 

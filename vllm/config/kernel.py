@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -130,6 +130,8 @@ MoEBackend = Literal[
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
     "flashinfer_b12x",
+    "flashinfer_moe_ep_mega_deep_gemm",
+    "flashinfer_moe_ep_mega_cutedsl",
     "marlin",
     "humming",
     "triton_unfused",
@@ -138,6 +140,39 @@ MoEBackend = Literal[
     "hpc",
     "emulation",
 ]
+
+# Backends that run the DeepSeek-V4 mega-MoE model path (fused expert module
+# plus prepare_megamoe routing), whether the experts compute natively
+# (deep_gemm) or through the flashinfer moe_ep runtime.
+MEGA_MOE_BACKENDS = frozenset(
+    {
+        "deep_gemm_mega_moe",
+        "flashinfer_moe_ep_mega_deep_gemm",
+        "flashinfer_moe_ep_mega_cutedsl",
+    }
+)
+
+# Architectures whose model code implements the mega-MoE path. MTP and DSpark
+# draft variants inherit the setting from these target models.
+MEGA_MOE_ARCHITECTURES = frozenset(
+    {
+        "DeepseekV4ForCausalLM",
+        "DeepSeekV4MTPModel",
+    }
+)
+
+
+def validate_mega_moe_model(moe_backend: str, architectures: Iterable[str]) -> None:
+    """Reject mega-MoE backends for models that lack the mega-MoE path."""
+    if moe_backend not in MEGA_MOE_BACKENDS:
+        return
+    if not any(arch in MEGA_MOE_ARCHITECTURES for arch in architectures):
+        raise ValueError(
+            f"moe_backend={moe_backend!r} is only supported for DeepSeek-V4 "
+            f"models ({sorted(MEGA_MOE_ARCHITECTURES)}), but the model is "
+            f"{list(architectures)}."
+        )
+
 
 LinearBackend = Literal[
     "auto",
@@ -204,6 +239,14 @@ class KernelConfig:
     - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (FP4 only)
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
+    - "flashinfer_moe_ep_mega_deep_gemm": Use the FlashInfer moe_ep
+      expert-parallel mega-MoE with the DeepGEMM megakernel, which consumes an
+      MXFP4 checkpoint verbatim (Blackwell, requires expert parallel;
+      DeepSeek-V4 only)
+    - "flashinfer_moe_ep_mega_cutedsl": Same, with the CuteDSL megakernel
+      (additionally requires NVSHMEM). The checkpoint selects the weight path:
+      an NVFP4 checkpoint is consumed prequantized, MXFP4 weights are
+      requantized at load
     - "marlin": Use Marlin kernels (weight-only quantization)
     - "humming": Use Humming Mixed Precision kernels
     - "triton_unfused": Use Triton unfused MoE kernels
@@ -285,6 +328,11 @@ class KernelConfig:
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
         """Set platform-specific defaults for the kernel config."""
         from vllm.platforms import current_platform
+
+        if vllm_config.model_config is not None:
+            validate_mega_moe_model(
+                self.moe_backend, vllm_config.model_config.architectures
+            )
 
         platform_op_priority = current_platform.get_default_ir_op_priority(vllm_config)
         logger.debug(

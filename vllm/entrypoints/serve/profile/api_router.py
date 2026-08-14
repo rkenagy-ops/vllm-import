@@ -21,7 +21,19 @@ def engine_client(request: Request) -> EngineClient:
 @router.post("/start_profile")
 async def start_profile(raw_request: Request):
     logger.info("Starting profiler...")
-    await engine_client(raw_request).start_profile()
+    
+    # 1. Look in URL query parameters first
+    profile_prefix = raw_request.query_params.get("profile_prefix")
+    
+    # 2. Fall back to JSON request body
+    try:
+        data = await raw_request.json()
+        if isinstance(data, dict) and "profile_prefix" in data:
+            profile_prefix = data["profile_prefix"]
+    except Exception:
+        pass
+        
+    await engine_client(raw_request).start_profile(profile_prefix=profile_prefix)
     logger.info("Profiler started.")
     return Response(status_code=200)
 

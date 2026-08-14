@@ -149,17 +149,31 @@ TRITON_BACKENDS = (
     Mxfp4MoeBackend.TRITON_UNFUSED,
 )
 
-# Backends whose interleaved path just de-interleaves w13 then reuses the
-# non-interleaved (MoE) conversion.
-_DEINTERLEAVE_BACKENDS = (
-    Mxfp4MoeBackend.DEEPGEMM_MXFP4,
-    Mxfp4MoeBackend.MARLIN,
-    Mxfp4MoeBackend.BATCHED_MARLIN,
-    Mxfp4MoeBackend.XPU,
-    Mxfp4MoeBackend.EMULATION,
-    Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
-    Mxfp4MoeBackend.AITER_MXFP4_FP8,
-)
+
+def _interleave_w13(
+    w13_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w13_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Convert contiguous w13 [gate; up] to interleaved [g0,u0,g1,u1,...]."""
+    e, n, k = w13_weight.shape
+    w13_weight = (
+        w13_weight.view(torch.uint8)
+        .view(e, 2, n // 2, k)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+        .view(e, n, k)
+        .view(w13_weight.dtype)
+    )
+    w13_weight_scale = (
+        w13_weight_scale.view(e, 2, n // 2, -1)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+        .view(e, n, -1)
+    )
+    if w13_bias is not None:
+        w13_bias = w13_bias.view(e, 2, n // 2).permute(0, 2, 1).contiguous().view(e, n)
+    return w13_weight, w13_weight_scale, w13_bias
 
 
 def _deinterleave_w13(
@@ -489,12 +503,18 @@ def _filter_by_activation(
     return bf16 if bf16 else backends
 
 
-def select_interleaved_mxfp4_moe_backend(
+def select_gpt_oss_mxfp4_moe_backend(
     config: FusedMoEConfig,
     activation_key: QuantKey | None = None,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
     """
-    Select the primary MXFP4 MoE backend.
+    Select the primary MXFP4 MoE backend for GPT-OSS (interleaved w13).
+
+    .. deprecated::
+        This function duplicates ``select_mxfp4_moe_backend`` with an
+        interleaved-specific priority list.
+        TODO: merge into ``select_mxfp4_moe_backend`` so that a single
+        entry-point handles both interleaved and non-interleaved checkpoints.
 
     Args:
         config: MoE configuration
@@ -683,6 +703,7 @@ def select_mxfp4_moe_backend(
             priority_backends, requested_activation_key
         )
 
+    unsupported_reasons = []
     for backend in priority_backends:
         act_key = (
             requested_activation_key
@@ -698,9 +719,20 @@ def select_mxfp4_moe_backend(
                 return backend, k_cls
             else:
                 logger.debug_once(_make_log_unsupported(backend, reason), scope="local")
+                unsupported_reasons.append((backend, reason))
 
+    unsupported_log = "; ".join(
+        [
+            f"backend: {backend.value}, reason: {reason}"
+            for backend, reason in unsupported_reasons
+        ]
+    )
     raise NotImplementedError(
-        "No MXFP4 MoE backend supports the deployment configuration."
+        "No MXFP4 MoE backend supports the deployment configuration. "
+        f"weight_key=kMxfp4Static, activation_key={activation_key}. "
+        f"Candidate backends were: "
+        f"{[backend.value for backend in priority_backends]}. "
+        f"Unsupported reasons: {unsupported_log}. "
     )
 
 
@@ -761,7 +793,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     return hidden_size, intermediate_size
 
 
-def convert_interleaved_weight_to_mxfp4_moe_kernel_format(
+def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     mxfp4_backend: Mxfp4MoeBackend,
     layer: torch.nn.Module,
     w13_weight: torch.Tensor,
@@ -770,8 +802,6 @@ def convert_interleaved_weight_to_mxfp4_moe_kernel_format(
     w2_weight_scale: torch.Tensor,
     w13_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
-    w13_input_scale: torch.Tensor | None = None,
-    w2_input_scale: torch.Tensor | None = None,
     _cache_permute_indices: dict[torch.Size, torch.Tensor] | None = None,
 ) -> tuple[
     torch.Tensor,
@@ -781,9 +811,24 @@ def convert_interleaved_weight_to_mxfp4_moe_kernel_format(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    """Convert loaded weights into backend-specific kernel format."""
+    """Convert interleaved GPT-OSS weights into backend-specific format.
 
-    if mxfp4_backend in _DEINTERLEAVE_BACKENDS:
+    .. deprecated::
+        Most backends now de-interleave w13 and delegate to
+        ``convert_weight_to_mxfp4_moe_kernel_format``.
+        TODO: merge into ``convert_weight_to_mxfp4_moe_kernel_format``
+        so that a single entry-point handles both layouts.
+    """
+
+    if mxfp4_backend in {
+        Mxfp4MoeBackend.DEEPGEMM_MXFP4,
+        Mxfp4MoeBackend.MARLIN,
+        Mxfp4MoeBackend.BATCHED_MARLIN,
+        Mxfp4MoeBackend.XPU,
+        Mxfp4MoeBackend.EMULATION,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_MXFP4_FP8,
+    }:
         w13_weight, w13_weight_scale, w13_bias = _deinterleave_w13(
             w13_weight, w13_weight_scale, w13_bias
         )
@@ -1639,6 +1684,10 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             )
         w13_input_scale = w13_input_scale.max().to(torch.float32)
         w2_input_scale = w2_input_scale.max().to(torch.float32)
+
+        w13_weight, w13_weight_scale, w13_bias = _interleave_w13(
+            w13_weight, w13_weight_scale, w13_bias
+        )
 
         w13_weight, w13_flex, w13_scale = _swizzle_mxfp4(w13_weight, w13_weight_scale)
         w2_weight, w2_flex, w2_scale = _swizzle_mxfp4(w2_weight, w2_weight_scale)

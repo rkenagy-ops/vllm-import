@@ -1322,8 +1322,8 @@ def test_rocm_mxfp4_moe_oracle(
     Test ROCm MXFP4 MoE using oracle functions.
 
     This test validates that the oracle functions work end-to-end:
-    - select_interleaved_mxfp4_moe_backend() selects a valid backend
-    - convert_interleaved_weight_to_mxfp4_moe_kernel_format() converts
+    - select_mxfp4_moe_backend() selects a valid backend
+    - convert_gpt_oss_weight_to_mxfp4_moe_kernel_format() converts
       weights without error
     - make_mxfp4_moe_quant_config() builds a valid quant config
     - make_mxfp4_moe_kernel() creates a kernel that runs without error
@@ -1345,7 +1345,7 @@ def test_rocm_mxfp4_moe_oracle(
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         backend_to_kernel_cls,
-        convert_interleaved_weight_to_mxfp4_moe_kernel_format,
+        convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
         make_mxfp4_moe_kernel,
         make_mxfp4_moe_quant_config,
     )
@@ -1458,7 +1458,7 @@ def test_rocm_mxfp4_moe_oracle(
 
     # Convert weights using oracle
     w13_conv, w2_conv, w13_scale_conv, w2_scale_conv, w13_bias_conv, w2_bias_conv = (
-        convert_interleaved_weight_to_mxfp4_moe_kernel_format(
+        convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=backend,
             layer=layer,  # type: ignore[arg-type]
             w13_weight=w13_quant,
@@ -1698,11 +1698,11 @@ def test_mxfp4_emulation_rounds_up_to_block_size(
     assert rounded_intermediate % OCP_MX_BLOCK_SIZE == 0
 
 
-def test_select_interleaved_mxfp4_moe_backend_raises_with_unsupported_reasons(
+def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """
-    select_interleaved_mxfp4_moe_backend() must raise NotImplementedError, with the
+    select_mxfp4_moe_backend() must raise NotImplementedError, with the
     collected per-backend unsupported reasons in the message, when no
     backend supports the requested deployment configuration.
     """
@@ -1743,4 +1743,4 @@ def test_select_interleaved_mxfp4_moe_backend_raises_with_unsupported_reasons(
     )
 
     with pytest.raises(NotImplementedError, match="Unsupported reasons"):
-        mxfp4_oracle.select_interleaved_mxfp4_moe_backend(moe_config)
+        mxfp4_oracle.select_mxfp4_moe_backend(moe_config)

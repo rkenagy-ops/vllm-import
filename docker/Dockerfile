@@ -683,10 +683,13 @@ RUN CUDA_VERSION_DASH=$(echo $CUDA_VERSION | cut -d. -f1,2 | tr '.' '-') && \
 # redistributing NVIDIA's proprietary cuda-checkpoint binary.
 RUN if [ "${TARGETPLATFORM}" = "linux/amd64" ]; then \
         set -eux; \
-        snapshot_build_deps="build-essential pkg-config libbsd-dev libcap-dev libnet1-dev libnl-3-dev libnl-route-3-dev libprotobuf-dev libprotobuf-c-dev protobuf-c-compiler protobuf-compiler python3-protobuf libgnutls28-dev libnftables-dev uuid-dev"; \
+        # Keep the compiler and NL headers required by runtime JIT and RDMA. \
+        snapshot_shared_build_deps="build-essential libnl-3-dev libnl-route-3-dev"; \
+        snapshot_build_deps="pkg-config libbsd-dev libcap-dev libnet1-dev libprotobuf-dev libprotobuf-c-dev protobuf-c-compiler protobuf-compiler python3-protobuf libgnutls28-dev libnftables-dev uuid-dev"; \
         snapshot_runtime_deps="libbsd0 libcap2 libnet1 libnl-3-200 libnl-route-3-200 libprotobuf-c1 libgnutls30t64 libnftables1 iproute2 iptables procps uuid-runtime util-linux"; \
         apt-get update -y; \
-        apt-get install -y --no-install-recommends ${snapshot_build_deps} ${snapshot_runtime_deps}; \
+        apt-get install -y --no-install-recommends \
+            ${snapshot_shared_build_deps} ${snapshot_build_deps} ${snapshot_runtime_deps}; \
         snapshot_build_dir="$(mktemp -d)"; \
         curl -fsSL "https://github.com/checkpoint-restore/criu/archive/refs/tags/v${CRIU_VERSION}.tar.gz" \
             -o "${snapshot_build_dir}/criu.tar.gz"; \

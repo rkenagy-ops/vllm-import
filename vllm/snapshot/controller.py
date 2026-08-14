@@ -669,7 +669,7 @@ class LocalSnapshotTools:
         self._record_child_log_size(workdir)
 
     def verify_dead(self, inventory: ProcessInventory) -> None:
-        process = self._children.pop(inventory.root_pid, None)
+        process = self._children.get(inventory.root_pid)
         if process is not None:
             process.wait(timeout=10)
         for pid in inventory.process_tree:
@@ -678,6 +678,7 @@ class LocalSnapshotTools:
             except ProcessLookupError:
                 continue
             raise SnapshotCreateError(f"process survived CRIU dump: {pid}")
+        self._children.pop(inventory.root_pid, None)
 
     def _version(self, command: list[str]) -> str:
         try:

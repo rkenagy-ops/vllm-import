@@ -79,6 +79,7 @@ _NON_IDENTITY_FIELDS = frozenset(
         "served_model_name",
     }
 )
+_MAX_PID = 2**31 - 1
 
 
 def validate_identity(expected: SnapshotManifest, actual: SnapshotManifest) -> None:
@@ -217,7 +218,7 @@ def _validate_manifest_dict(value: dict[str, object]) -> None:
     if (
         type(process_tree) is not list
         or not process_tree
-        or any(type(pid) is not int or pid <= 0 for pid in process_tree)
+        or any(type(pid) is not int or not 0 < pid <= _MAX_PID for pid in process_tree)
         or len(set(process_tree)) != len(process_tree)
     ):
         _invalid_manifest("process_tree")
@@ -226,7 +227,7 @@ def _validate_manifest_dict(value: dict[str, object]) -> None:
     if (
         type(cuda_holders) is not list
         or not cuda_holders
-        or any(type(pid) is not int or pid <= 0 for pid in cuda_holders)
+        or any(type(pid) is not int or not 0 < pid <= _MAX_PID for pid in cuda_holders)
         or len(set(cuda_holders)) != len(cuda_holders)
         or not set(cuda_holder_values).issubset(process_tree_values)
     ):
@@ -256,8 +257,8 @@ def _validate_manifest_dict(value: dict[str, object]) -> None:
         or type(token_ids[0]) is not int
         or token_ids[0] < 0
         or type(oracle_text) is not str
-        or type(logprob) not in (int, float)
-        or not math.isfinite(cast(int | float, logprob))
+        or type(logprob) is not float
+        or not math.isfinite(logprob)
     ):
         _invalid_manifest("oracle")
 
@@ -332,11 +333,19 @@ def read_manifest(path: Path) -> SnapshotManifest:
         raise SnapshotSecurityError(
             f"manifest does not exist: {manifest_path}"
         ) from error
-    with os.fdopen(file_descriptor, encoding="utf-8") as manifest_file:
-        value = json.load(manifest_file)
+    try:
+        with os.fdopen(file_descriptor, encoding="utf-8") as manifest_file:
+            value = json.load(manifest_file)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise SnapshotCompatibilityError("invalid snapshot manifest: JSON") from error
     if not isinstance(value, dict):
-        raise SnapshotSecurityError("manifest root must be a JSON object")
-    return _manifest_from_dict(value)
+        _invalid_manifest("root")
+    try:
+        return _manifest_from_dict(value)
+    except SnapshotCompatibilityError:
+        raise
+    except (KeyError, OverflowError, TypeError, ValueError) as error:
+        raise SnapshotCompatibilityError("invalid snapshot manifest") from error
 
 
 def inspect_snapshot(path: Path) -> dict[str, object]:

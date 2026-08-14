@@ -8,10 +8,6 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.transformers_utils.config import get_config
-from vllm.transformers_utils.model_arch_config_convertor import (
-    ModelArchConfigConvertorBase,
-)
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
@@ -34,6 +30,10 @@ DEVICE_BACKENDS: dict[str, DeviceConfig] = {
         available=current_platform.is_xpu() and HAS_TRITON,
         backends=["TRITON_ATTN"],
     ),
+    "rocm": DeviceConfig(
+        available=current_platform.is_rocm() and HAS_TRITON,
+        backends=["TRITON_ATTN"],
+    ),
 }
 
 DEFAULT_MODEL = "Qwen/Qwen3-1.7B"
@@ -41,6 +41,11 @@ TEST_MODEL = os.getenv("VLLM_TEST_MODEL", DEFAULT_MODEL)
 
 # Override backends for MLA models (MLA only supported on CUDA).
 if os.getenv("VLLM_TEST_MODEL"):
+    from vllm.transformers_utils.config import get_config
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
     config = get_config(TEST_MODEL, trust_remote_code=False)
     if ModelArchConfigConvertorBase(config, config.get_text_config()).is_deepseek_mla():
         DEVICE_BACKENDS["cuda"] = DeviceConfig(
@@ -52,6 +57,10 @@ if os.getenv("VLLM_TEST_MODEL"):
             available=DEVICE_BACKENDS["xpu"].available,
             backends=[],
         )
+        DEVICE_BACKENDS["rocm"] = DeviceConfig(
+            available=DEVICE_BACKENDS["rocm"].available,
+            backends=["TRITON_MLA"],
+        )
 
 # Only include backends for devices that are actually available.
 BACKENDS: list[str] = sorted(
@@ -60,12 +69,23 @@ BACKENDS: list[str] = sorted(
 
 skip_unsupported = pytest.mark.skipif(
     not any(cfg.available for cfg in DEVICE_BACKENDS.values()),
-    reason="Requires CUDA >= Ampere (SM80) or Intel XPU with Triton",
+    reason="Requires CUDA >= Ampere (SM80), ROCm, or Intel XPU with Triton",
 )
 
 skip_if_not_cuda = pytest.mark.skipif(
     not DEVICE_BACKENDS["cuda"].available,
     reason="Requires CUDA >= Ampere (SM80)",
+)
+
+skip_if_not_cuda_alike = pytest.mark.skipif(
+    not (DEVICE_BACKENDS["cuda"].available or DEVICE_BACKENDS["rocm"].available),
+    reason="Requires CUDA >= Ampere (SM80) or ROCm",
+)
+
+
+requires_mx = pytest.mark.skipif(
+    not (current_platform.is_rocm() and current_platform.supports_mx()),
+    reason="requires a ROCm device with native MX support (gfx95x)",
 )
 
 
@@ -133,3 +153,18 @@ def _extract_step_logprobs(request_output):
 
 def is_device_capability_below_90() -> bool:
     return not current_platform.has_device_capability(90)
+
+
+def shutdown_llm(llm) -> None:
+    """Tear an ``LLM`` down so the next model load has its VRAM back.
+    Note: Under ``VLLM_ENABLE_V1_MULTIPROCESSING=0`` the
+    engine still shuts down, but its VRAM is not recoverable in-process; run
+    those tests in a spawned interpreter.
+    """
+    llm.llm_engine.engine_core.shutdown()
+
+
+def bits(t: torch.Tensor) -> torch.Tensor:
+    """Reinterpret ``t`` as integers, so comparisons are bitwise."""
+    view = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[t.element_size()]
+    return t.contiguous().view(view)

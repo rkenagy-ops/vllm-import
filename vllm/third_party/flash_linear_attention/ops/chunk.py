@@ -10,14 +10,29 @@
 
 import torch
 
-from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
-from .chunk_o import chunk_fwd_o
-from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
-from .cumsum import chunk_local_cumsum
+import vllm.envs as envs
+from vllm.platforms import current_platform
+
 from .l2norm import l2norm_fwd
-from .solve_tril import solve_tril
 from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
-from .wy_fast import recompute_w_u_fwd
+
+# On CPU with triton-cpu enabled, use the CPU-dedicated kernels (CPU-specific
+# autotune/heuristics, free to diverge from the GPU versions); otherwise use
+# the shared GPU kernels.
+if current_platform.is_cpu() and envs.VLLM_CPU_USE_TRITON:
+    from .cpu.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+    from .cpu.chunk_o import chunk_fwd_o
+    from .cpu.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+    from .cpu.cumsum import chunk_local_cumsum
+    from .cpu.solve_tril import solve_tril
+    from .cpu.wy_fast import recompute_w_u_fwd
+else:
+    from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
+    from .chunk_o import chunk_fwd_o
+    from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+    from .cumsum import chunk_local_cumsum
+    from .solve_tril import solve_tril
+    from .wy_fast import recompute_w_u_fwd
 
 
 def chunk_gated_delta_rule_fwd(

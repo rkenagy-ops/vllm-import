@@ -207,6 +207,7 @@ def create_snapshot(
     target.mkdir(mode=0o700)
     validate_artifact_root(target, creating=False)
     published = False
+    verified_dead = False
     root_pid: int | None = None
     inventory: ProcessInventory | None = None
     try:
@@ -223,13 +224,14 @@ def create_snapshot(
         inventory = toolset.inventory(root_pid)
         toolset.dump(target, inventory)
         toolset.verify_dead(inventory)
+        verified_dead = True
         manifest = toolset.make_manifest(args, child_argv, inventory, oracle, target)
         if not manifest.complete:
             raise SnapshotCreateError("snapshot manifest is incomplete")
         toolset.publish(target, manifest)
         published = True
     except BaseException:
-        if root_pid is not None:
+        if root_pid is not None and not verified_dead:
             toolset.abort_create(root_pid, inventory)
         raise
     finally:
@@ -1033,9 +1035,16 @@ class LocalSnapshotTools:
             )
 
     def abort_create(self, root_pid: int, _inventory: ProcessInventory | None) -> None:
+        process = self._children.get(root_pid)
+        if process is None:
+            return
+        if process.poll() is not None:
+            self._children.pop(root_pid, None)
+            return
         with suppress(ProcessLookupError):
             os.killpg(root_pid, signal.SIGKILL)
-        process = self._children.pop(root_pid, None)
-        if process is not None:
-            with suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=10)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return
+        self._children.pop(root_pid, None)

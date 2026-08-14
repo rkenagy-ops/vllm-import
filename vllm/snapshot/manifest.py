@@ -3,11 +3,12 @@
 
 import dataclasses
 import json
+import math
 import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 
 class SnapshotError(RuntimeError):
@@ -151,8 +152,119 @@ def _manifest_to_dict(manifest: SnapshotManifest) -> dict[str, object]:
     return dataclasses.asdict(manifest)
 
 
+def _invalid_manifest(field: str) -> NoReturn:
+    raise SnapshotCompatibilityError(f"invalid snapshot manifest: {field}")
+
+
+def _validate_manifest_dict(value: dict[str, object]) -> None:
+    expected_fields = {field.name for field in dataclasses.fields(SnapshotManifest)}
+    if set(value) != expected_fields:
+        _invalid_manifest("fields")
+
+    schema_version = value["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        _invalid_manifest("schema_version")
+    if value["complete"] is not True:
+        _invalid_manifest("complete")
+    boundary = value["boundary"]
+    if type(boundary) is not str or boundary not in {
+        "post-engine-init-pre-http-bind",
+        "post-engine-init-reloadable-state-released",
+    }:
+        _invalid_manifest("boundary")
+
+    artifact_bytes = value["artifact_bytes"]
+    if type(artifact_bytes) is not int or artifact_bytes < 0:
+        _invalid_manifest("artifact_bytes")
+    for field in (
+        "created_at",
+        "source_revision",
+        "binary_revision",
+        "python_version",
+        "torch_version",
+        "cuda_runtime",
+        "driver_version",
+        "criu_version",
+        "cuda_checkpoint_sha256",
+        "kernel_release",
+        "host_id",
+        "gpu_name",
+        "gpu_uuid",
+        "model",
+        "served_model_name",
+        "model_revision",
+        "tokenizer_revision",
+    ):
+        if type(value[field]) is not str:
+            _invalid_manifest(field)
+
+    engine_argv = value["engine_argv"]
+    if type(engine_argv) is not list or not all(
+        type(item) is str for item in engine_argv
+    ):
+        _invalid_manifest("engine_argv")
+    environment = value["environment"]
+    if type(environment) is not list or not all(
+        type(item) is list
+        and len(item) == 2
+        and all(type(part) is str for part in item)
+        for item in environment
+    ):
+        _invalid_manifest("environment")
+
+    process_tree = value["process_tree"]
+    process_tree_values = cast(list[int], process_tree)
+    if (
+        type(process_tree) is not list
+        or not process_tree
+        or any(type(pid) is not int or pid <= 0 for pid in process_tree)
+        or len(set(process_tree)) != len(process_tree)
+    ):
+        _invalid_manifest("process_tree")
+    cuda_holders = value["cuda_holders"]
+    cuda_holder_values = cast(list[int], cuda_holders)
+    if (
+        type(cuda_holders) is not list
+        or not cuda_holders
+        or any(type(pid) is not int or pid <= 0 for pid in cuda_holders)
+        or len(set(cuda_holders)) != len(cuda_holders)
+        or not set(cuda_holder_values).issubset(process_tree_values)
+    ):
+        _invalid_manifest("cuda_holders")
+
+    socket_inventory = value["socket_inventory"]
+    socket_fields = {field.name for field in dataclasses.fields(SocketIdentity)}
+    if type(socket_inventory) is not list:
+        _invalid_manifest("socket_inventory")
+    for item in cast(list[dict[str, object]], socket_inventory):
+        if type(item) is not dict or set(item) != socket_fields:
+            _invalid_manifest("socket_inventory")
+        if any(
+            type(item[field]) is not str for field in socket_fields - {"remote_address"}
+        ) or (
+            item["remote_address"] is not None
+            and type(item["remote_address"]) is not str
+        ):
+            _invalid_manifest("socket_inventory")
+
+    token_ids = value["oracle_token_ids"]
+    oracle_text = value["oracle_text"]
+    logprob = value["oracle_sampled_token_logprob"]
+    if (
+        type(token_ids) is not list
+        or len(token_ids) != 1
+        or type(token_ids[0]) is not int
+        or token_ids[0] < 0
+        or type(oracle_text) is not str
+        or type(logprob) not in (int, float)
+        or not math.isfinite(cast(int | float, logprob))
+    ):
+        _invalid_manifest("oracle")
+
+
 def _manifest_from_dict(value: dict[str, object]) -> SnapshotManifest:
     value = dict(value)
+    _validate_manifest_dict(value)
     engine_argv = cast(list[str], value["engine_argv"])
     environment = cast(list[list[str]], value["environment"])
     socket_inventory = cast(list[dict[str, Any]], value["socket_inventory"])

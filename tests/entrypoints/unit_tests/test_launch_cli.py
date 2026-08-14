@@ -7,6 +7,7 @@ import dataclasses
 import io
 import json
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -15,7 +16,7 @@ import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import create_autospec, patch
 
 import pytest
@@ -672,6 +673,47 @@ def test_snapshot_create_outcomes_and_child_paths(
     failing_tools.abort_create.assert_called_once()
     assert not failed.exists()
 
+    for failure_stage in ("make_manifest", "publish"):
+        target = tmp_path / f"failed-{failure_stage}"
+        failed_after_dump = _fake_snapshot_tools()
+        getattr(failed_after_dump, failure_stage).side_effect = RuntimeError(
+            f"{failure_stage} failed"
+        )
+        with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
+            create_snapshot(
+                argparse.Namespace(
+                    snapshot_dir=str(target),
+                    model_tag="Qwen/Qwen3-0.6B",
+                    include_model_state=False,
+                ),
+                tools=failed_after_dump,
+            )
+        failed_after_dump.verify_dead.assert_called_once()
+        failed_after_dump.abort_create.assert_not_called()
+        assert not target.exists()
+
+    signals: list[tuple[int, signal.Signals]] = []
+    waits: list[float] = []
+    local_tools = LocalSnapshotTools()
+    local_tools._children[100] = cast(
+        Any,
+        SimpleNamespace(poll=lambda: None, wait=lambda timeout: waits.append(timeout)),
+    )
+    local_tools._children[101] = cast(
+        Any, SimpleNamespace(poll=lambda: 0, wait=lambda timeout: waits.append(timeout))
+    )
+
+    def record_signal(pid: int, signum: signal.Signals) -> None:
+        assert pid in local_tools._children
+        signals.append((pid, signum))
+
+    monkeypatch.setattr(snapshot_controller.os, "killpg", record_signal)
+    local_tools.abort_create(999, None)
+    local_tools.abort_create(101, None)
+    local_tools.abort_create(100, None)
+    assert signals == [(100, signal.SIGKILL)]
+    assert waits == [10]
+
     captured: dict[str, object] = {}
 
     class Child:
@@ -705,8 +747,8 @@ def test_snapshot_restore_rejects_identity_and_cleans_oracle_mismatch(tmp_path: 
     args = argparse.Namespace(snapshot_dir=str(artifact), host="127.0.0.1", port=9000)
 
     identity_mismatch = _fake_snapshot_tools()
-    identity_mismatch.current_identity.side_effect = (
-        lambda manifest: dataclasses.replace(manifest, model_revision="different")
+    identity_mismatch.current_identity.side_effect = lambda manifest: (
+        dataclasses.replace(manifest, model_revision="different")
     )
     with pytest.raises(SnapshotCompatibilityError, match="model_revision"):
         restore_snapshot(args, tools=identity_mismatch)
@@ -717,6 +759,48 @@ def test_snapshot_restore_rejects_identity_and_cleans_oracle_mismatch(tmp_path: 
     with pytest.raises(SnapshotRestoreError, match="oracle mismatch"):
         restore_snapshot(args, tools=oracle_mismatch)
     oracle_mismatch.cleanup.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"schema_version": 2}, "schema_version"),
+        ({"complete": 1}, "complete"),
+        ({"boundary": "future-boundary"}, "boundary"),
+        ({"model": 7}, "model"),
+        ({"engine_argv": "Qwen/Qwen3-0.6B"}, "engine_argv"),
+        ({"environment": {"VLLM_USE_V1": "1"}}, "environment"),
+        ({"process_tree": []}, "process_tree"),
+        ({"process_tree": [0]}, "process_tree"),
+        ({"process_tree": [100, 100]}, "process_tree"),
+        ({"cuda_holders": [0]}, "cuda_holders"),
+        ({"cuda_holders": [101, 101]}, "cuda_holders"),
+        ({"cuda_holders": [999]}, "cuda_holders"),
+        ({"oracle_token_ids": []}, "oracle"),
+        ({"oracle_token_ids": [-1]}, "oracle"),
+        ({"oracle_text": 7}, "oracle"),
+        ({"oracle_sampled_token_logprob": float("nan")}, "oracle"),
+    ],
+)
+def test_snapshot_manifest_rejects_invalid_runtime_state_before_restore(
+    tmp_path: Path, changes: dict[str, object], message: str
+):
+    artifact = tmp_path / "snapshot"
+    artifact.mkdir(mode=0o700)
+    payload = dataclasses.asdict(_manifest())
+    payload.update(changes)
+    manifest_path = artifact / "manifest.json"
+    manifest_path.write_text(json.dumps(payload))
+    manifest_path.chmod(0o600)
+
+    with pytest.raises(SnapshotCompatibilityError, match=message):
+        read_manifest(artifact)
+
+    tools = _fake_snapshot_tools()
+    args = argparse.Namespace(snapshot_dir=str(artifact), host="127.0.0.1", port=9000)
+    with pytest.raises(SnapshotCompatibilityError, match=message):
+        restore_snapshot(args, tools=tools)
+    tools.restore.assert_not_called()
 
 
 def test_snapshot_restore_pid_transaction_and_stale_release(

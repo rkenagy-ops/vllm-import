@@ -729,8 +729,38 @@ class NvmlCudaPlatform(CudaPlatformBase):
         try:
             return int(device_id)
         except ValueError:
-            handle = pynvml.nvmlDeviceGetHandleByUUID(device_id)
-            return pynvml.nvmlDeviceGetIndex(handle)
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByUUID(device_id)
+                return pynvml.nvmlDeviceGetIndex(handle)
+            except pynvml.NVMLError_NotFound:
+                # CUDA_VISIBLE_DEVICES accepts a UUID prefix, but NVML needs
+                # an exact match, so fall back to a prefix scan.
+                prefix = device_id.removeprefix("GPU-").removeprefix("MIG-")
+                for index in range(pynvml.nvmlDeviceGetCount()):
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+                    uuid = pynvml.nvmlDeviceGetUUID(handle)
+                    if uuid.removeprefix("GPU-").startswith(prefix):
+                        return index
+                    # MIG instances share the parent GPU's physical index.
+                    try:
+                        for mig_idx in range(
+                            pynvml.nvmlDeviceGetMaxMigDeviceCount(handle)
+                        ):
+                            mig_handle = pynvml.nvmlDeviceGetMigDeviceHandleByIndex(
+                                handle, mig_idx
+                            )
+                            mig_uuid = pynvml.nvmlDeviceGetUUID(mig_handle)
+                            if mig_uuid.removeprefix("MIG-").startswith(prefix):
+                                parent = (
+                                    pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(
+                                        mig_handle
+                                    )
+                                )
+                                return pynvml.nvmlDeviceGetIndex(parent)
+                    except pynvml.NVMLError:
+                        # No MIG instances on this device (or MIG disabled).
+                        pass
+                raise
 
     @classmethod
     @cache

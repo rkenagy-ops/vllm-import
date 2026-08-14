@@ -25,6 +25,7 @@ from vllm.v1.worker.encoder_cudagraph import (
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
     EncoderCudaGraphReplayBuffers,
     EncoderItemSpec,
 )
@@ -186,6 +187,25 @@ class TestFindBudgetGraph:
         assert mgr.token_budgets == [2048, 4096, 8192]
         # Budget selection still works correctly after sorting
         assert mgr._find_smallest_fitting_budget_given_tokens(3000) == 4096
+
+    @pytest.mark.parametrize(
+        "total_tokens,expected",
+        [
+            (2048, 2048),
+            (2049, None),
+            (4096, 4096),
+            (8191, None),
+            (8192, 8192),
+            (9000, None),
+        ],
+    )
+    def test_require_exact_match(self, total_tokens, expected):
+        mgr = _make_manager_with_budgets([2048, 4096, 8192])
+        result = mgr._find_smallest_fitting_budget_given_tokens(
+            total_tokens,
+            require_exact_match=True,
+        )
+        assert result == expected
 
     def test_num_graphs_to_capture_tracks_budgets(self):
         mgr = _make_manager_with_budgets([8192, 2048, 4096])
@@ -533,6 +553,20 @@ class TestEncoderCudaGraphCaptureReplay:
         assert len(result) == 1
         # Eager output: SimpleMockViTModel produces n_out = 81 tokens
         assert result[0].shape == (81, _HIDDEN)
+        assert self.mgr.graph_misses == 1
+
+    def test_eager_fallback_when_exact_budget_is_required(self):
+        self.mgr.config.paths["default"] = EncoderCudaGraphPathConfig(
+            require_exact_token_budget_match=True
+        )
+        # [1,6,6] produces 9 tokens, which fits the 16-token graph but does
+        # not exactly match a captured budget.
+        mm_kwargs = _make_mm_kwargs([[1, 6, 6]], self.device, self.dtype)
+        result = self.mgr.execute(mm_kwargs)
+
+        assert result is not None
+        assert result[0].shape == (9, _HIDDEN)
+        assert self.mgr.graph_hits == 0
         assert self.mgr.graph_misses == 1
 
     # --- counters ---

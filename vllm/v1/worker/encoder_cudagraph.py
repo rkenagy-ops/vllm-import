@@ -59,6 +59,7 @@ class EncoderCudaGraphManager:
         device: torch.device,
         dtype: torch.dtype,
         model: SupportsEncoderCudaGraph,
+        config: EncoderCudaGraphConfig | None = None,
     ):
         """Initialize CUDA graph manager with provided token budgets
         and max batch size."""
@@ -66,7 +67,7 @@ class EncoderCudaGraphManager:
         self.device = device
         self.dtype = dtype
         self.model = model
-        self.config: EncoderCudaGraphConfig = model.get_encoder_cudagraph_config()
+        self.config = config or model.get_encoder_cudagraph_config()
 
         comp_config = vllm_config.compilation_config
         user_budgets = comp_config.encoder_cudagraph_token_budgets
@@ -283,7 +284,11 @@ class EncoderCudaGraphManager:
         )
 
     def _find_smallest_fitting_budget_given_tokens(
-        self, total_tokens: int, budgets: list[int] | None = None
+        self,
+        total_tokens: int,
+        budgets: list[int] | None = None,
+        *,
+        require_exact_match: bool = False,
     ) -> int | None:
         """Find smallest budget >= total_tokens.
 
@@ -293,6 +298,8 @@ class EncoderCudaGraphManager:
         budgets = budgets if budgets is not None else self.token_budgets
         for budget in budgets:
             if budget >= total_tokens:
+                if require_exact_match and budget != total_tokens:
+                    return None
                 return budget
         return None
 
@@ -389,7 +396,11 @@ class EncoderCudaGraphManager:
                     0
                     if current_tokens[path] == 0
                     else self._find_smallest_fitting_budget_given_tokens(
-                        current_tokens[path], self.path_token_budgets[path]
+                        current_tokens[path],
+                        self.path_token_budgets[path],
+                        require_exact_match=self.config.paths[
+                            path
+                        ].require_exact_token_budget_match,
                     )
                 )
                 for path in paths

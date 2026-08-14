@@ -6756,11 +6756,19 @@ class GPUModelRunner(
         if not supports_encoder_cudagraph(raw_model):
             return None
 
+        model = cast(SupportsEncoderCudaGraph, raw_model)
+        config = model.get_encoder_cudagraph_config()
+        # Models may disable every graph modality for configurations that use
+        # precomputed embeddings or eager-only postprocessing.
+        if not config.modalities:
+            return None
+
         return EncoderCudaGraphManager(
             vllm_config=self.vllm_config,
             device=self.device,
             dtype=self.dtype,
-            model=cast(SupportsEncoderCudaGraph, raw_model),
+            model=model,
+            config=config,
         )
 
     @torch.inference_mode()

@@ -34,6 +34,17 @@ _R = TypeVar("_R")
 class CompilationTimes(NamedTuple):
     language_model: float
     encoder: float
+    # GPU memory (bytes) consumed by warmup and CUDA graph capture beyond the
+    # profiled baseline; used by the extensible KV cache flow to compute the
+    # final KV cache size from actual usage.
+    warmup_memory: int = 0
+    # Profiled transient activation peak (bytes) above steady-state usage; the
+    # extensible KV cache flow scales its safety margin off this.
+    transient_peak_headroom: int = 0
+    # Per-step encoder token budget after warmup fitting, if warmup had to
+    # reduce it to fit the worst-case encoder batch in memory; the engine
+    # applies the smallest worker value to the scheduler.
+    encoder_budget_tokens: int | None = None
 
 
 class WorkerBase:
@@ -104,11 +115,20 @@ class WorkerBase:
         cache_config = getattr(self.vllm_config, "cache_config", None)
         return getattr(cache_config, "kv_cache_layout", None)
 
+    def extend_kv_cache(self, kv_cache_config: Any) -> None:
+        raise RuntimeError(
+            f"{self.__class__.__name__} does not support extensible KV cache."
+        )
+
+    def extensible_kv_cache_unsupported_reason(self) -> str | None:
+        """Return why this worker cannot use the extensible KV cache, or None."""
+        return f"not supported by {self.__class__.__name__}"
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Prepare model for execution through compilation/warmup.
 
         Returns:
-            Compilation times (language_model, encoder) in seconds.
+            Compilation times in seconds and warmup memory in bytes.
         """
         raise NotImplementedError
 
@@ -331,13 +351,27 @@ class WorkerWrapperBase:
         self,
         kv_cache_configs: list[Any],
         kv_cache_layout: str | None = None,
+        extensible: bool = False,
     ) -> None:
         kv_cache_config = kv_cache_configs[self.global_rank]
         assert self.vllm_config is not None
         if kv_cache_layout is not None:
             self.vllm_config.cache_config.kv_cache_layout = kv_cache_layout
         with set_current_vllm_config(self.vllm_config):
-            self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+            if extensible:
+                # Only forward the kwarg when set: worker classes that don't
+                # support the extensible KV cache keep the plain signature.
+                self.worker.initialize_from_config(  # type: ignore
+                    kv_cache_config, extensible=True
+                )
+            else:
+                self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+
+    def extend_kv_cache(self, kv_cache_configs: list[Any]) -> None:
+        kv_cache_config = kv_cache_configs[self.global_rank]
+        assert self.vllm_config is not None
+        with set_current_vllm_config(self.vllm_config):
+            self.worker.extend_kv_cache(kv_cache_config)  # type: ignore
 
     def init_device(self):
         assert self.vllm_config is not None

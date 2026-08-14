@@ -70,25 +70,6 @@ MRV1_UNSUPPORTED_PIECEWISE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {"DeepseekV4ForCausalLM"}
 )
 
-DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
-    {
-        "DeepseekV2ForCausalLM",
-        "DeepseekV4ForCausalLM",
-        "GraniteMoeForCausalLM",
-        "InklingForCausalLM",
-        "InklingForConditionalGeneration",
-        "KimiK3ForConditionalGeneration",
-        "LongcatFlashNgramForCausalLM",
-        "Qwen2MoeForCausalLM",
-    }
-)
-
-
-@lru_cache
-def default_v2_model_runner_architectures() -> frozenset[str]:
-    """Architectures defaulting to the V2 model runner on this platform."""
-    return DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES
-
 
 class OptimizationLevel(IntEnum):
     """Optimization level enum."""
@@ -670,26 +651,7 @@ class VllmConfig:
 
     def _is_default_v2_model_runner_model(self) -> bool:
         model_config = self.model_config
-        if model_config is None:
-            return False
-
-        if model_config.runner_type != "generate":
-            return False
-
-        architectures = getattr(model_config, "architectures", [])
-        default_architectures = default_v2_model_runner_architectures()
-        is_default_v2_architecture = any(
-            arch in default_architectures for arch in architectures
-        )
-
-        if getattr(model_config, "is_hybrid", False) and (
-            not is_default_v2_architecture
-        ):
-            return False
-
-        if getattr(model_config, "is_attention_free", False):
-            return False
-        return is_default_v2_architecture or not model_config.is_moe
+        return model_config is not None and model_config.runner_type == "generate"
 
     def _validate_mrv1_piecewise_cudagraph(self) -> None:
         if self.use_v2_model_runner:
@@ -1605,6 +1567,9 @@ class VllmConfig:
                 "Remove VLLM_USE_V2_MODEL_RUNNER=0."
             )
 
+        if self.cache_config.enable_extensible_kv_cache:
+            self._validate_extensible_kv_cache()
+
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
         self._set_compile_ranges()
@@ -2475,6 +2440,48 @@ class VllmConfig:
             unsupported.append("KV sharing fast prefill")
 
         return unsupported
+
+    def _validate_extensible_kv_cache(self) -> None:
+        """Check for configurations the extensible KV cache cannot support.
+
+        Config-level only, so they fail before workers are spawned; driver
+        support is resolved later, worker-side (each worker probes its own
+        driver before memory profiling) and by `use_extensible_kv_cache`.
+        """
+        from vllm.platforms import current_platform
+
+        if self.model_config is not None and self.model_config.runner_type == "draft":
+            # Draft configs are derived from the target's via replace() and
+            # share its cache_config; re-validation must not disable the
+            # extensible KV cache under the live target engine.
+            return
+
+        reason = None
+        if not current_platform.is_cuda_alike():
+            reason = f"{current_platform.device_type} is not a CUDA or ROCm platform"
+        elif not self.use_v2_model_runner:
+            reason = "it requires the V2 model runner"
+        elif (
+            self.kv_transfer_config is not None
+            and self.model_config is not None
+            and self.model_config.enable_sleep_mode
+        ):
+            # Waking remaps physical pages, invalidating the connector's
+            # memory registration.
+            reason = "sleep mode is not supported alongside KV connectors"
+        if reason is None:
+            return
+
+        if self.cache_config.user_specified_enable_extensible_kv_cache:
+            raise ValueError(
+                f"enable_extensible_kv_cache=True cannot be honored: {reason}."
+            )
+        logger.info_once(
+            "Not using the extensible KV cache: %s. KV cache sizing will use "
+            "profiling estimates instead of measured usage.",
+            reason,
+        )
+        self.cache_config.disable_extensible_kv_cache()
 
     def _validate_v2_model_runner(self) -> None:
         """Check for features not yet supported by the V2 model runner."""

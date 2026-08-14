@@ -24,6 +24,9 @@ def maybe_exec_rust_bench() -> None:
     if sys.argv[1:3] != ["bench", "serve"] or not envs.VLLM_USE_RUST_BENCH:
         return
 
+    from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
+
+    cli_env_setup()
     rust_cli = envs.VLLM_RUST_FRONTEND_PATH
     if rust_cli is None:
         raise RuntimeError(

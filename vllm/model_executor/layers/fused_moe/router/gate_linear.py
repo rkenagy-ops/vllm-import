@@ -4,14 +4,25 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm._custom_ops as ops
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.platforms import current_platform
+from vllm.utils.hpc import (
+    has_hpc_bf16xfp32_gemm,
+    hpc_gemm_bf16xfp32,
+)
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+
+class GateLinearWeightProcess(UnquantizedLinearMethod):
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer._process_gate_weights_after_loading()
+        super().process_weights_after_loading(layer)
 
 
 @PluggableLayer.register("gate_linear")
@@ -144,6 +155,22 @@ class GateLinear(ReplicatedLinear):
                 and is_available()
             )
 
+        self.allow_hpc_router_gemm = (
+            envs.VLLM_ENABLE_HPC_ROUTER_GEMM
+            and not bias
+            and self.weight.dtype == torch.float32
+            and current_platform.is_cuda()
+            and is_hopper
+            and input_size % 8 == 0
+            and output_size % 64 == 0
+            and has_hpc_bf16xfp32_gemm()
+            and out_dtype == torch.float32
+        )
+
+        if self.allow_hpc_router_gemm:
+            self.quant_method = GateLinearWeightProcess()
+            logger.info_once("Enabled HPC BF16xFP32 router GEMM.")
+
     def set_out_dtype(self, out_dtype: torch.dtype) -> None:
         """Set output dtype for the router logits after init.
 
@@ -176,6 +203,18 @@ class GateLinear(ReplicatedLinear):
                 and is_available()
             )
 
+    def _process_gate_weights_after_loading(self):
+        if self.allow_hpc_router_gemm:
+            import hpc
+
+            with torch.no_grad():
+                y = self.weight.data
+                self.hpc_w_high = y.to(torch.bfloat16)
+                self.hpc_w_low = (
+                    (y - self.hpc_w_high.float()) / _HPC_GEMM_WEIGHT_SCALE
+                ).to(torch.bfloat16)
+                self.hpc_split_flag = hpc.get_gemm_bf16xfp32_workspace(y.shape[0])
+
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
@@ -194,6 +233,22 @@ class GateLinear(ReplicatedLinear):
                 hidden_states=x,
                 router_weight=self.weight,
                 output_dtype=self.out_dtype,
+            )
+            return output, None
+
+        # HPC BF16 activation x FP32 router weight.
+        if (
+            self.allow_hpc_router_gemm
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[0] > _FP32_ROUTER_GEMM_MAX_TOKENS
+        ):
+            output = hpc_gemm_bf16xfp32(
+                x=x,
+                weight_high=self.hpc_w_high,
+                weight_low=self.hpc_w_low,
+                scale=_HPC_GEMM_WEIGHT_SCALE,
+                split_flag=self.hpc_split_flag,
             )
             return output, None
 
@@ -273,3 +328,9 @@ direct_register_custom_op(
     op_func=fp32_router_gemm_dispatch_impl,
     fake_impl=fp32_router_gemm_dispatch_fake,
 )
+
+
+# The HPC-Ops bf16xfp32 GEMM consumes the fp32 weight decomposed into two
+# bf16 halves: w_high = w.bf16 and w_low = ((w - w_high) / scale).bf16 with
+# scale = 1/256, so that w ~= w_high + scale * w_low.
+_HPC_GEMM_WEIGHT_SCALE = 1.0 / 256.0

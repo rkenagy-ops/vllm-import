@@ -6,7 +6,6 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import ValidationError
 
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -20,12 +19,10 @@ from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.openai.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
     load_aware_call,
-    sanitize_message,
     validate_json_request,
     with_cancellation,
 )
 from vllm.entrypoints.serve.utils.error_response import create_error_response
-from vllm.exceptions import VLLMClientError
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -46,27 +43,6 @@ def translate_error_response(response: ErrorResponse) -> JSONResponse:
     )
     return JSONResponse(
         status_code=response.error.code, content=anthropic_error.model_dump()
-    )
-
-
-def _translate_exception(e: Exception) -> JSONResponse:
-    """Return a 4xx response for client-caused errors, 500 otherwise.
-
-    Client-caused failures (invalid input that passes the Anthropic schema but
-    fails the OpenAI conversion, or any ``VLLMClientError``) must not surface
-    as a 500. ``pydantic.ValidationError`` subclasses ``ValueError``, which
-    ``create_error_response`` maps to ``BadRequestError``.
-    """
-    if isinstance(e, (VLLMClientError, ValidationError)):
-        return translate_error_response(create_error_response(e))
-    return JSONResponse(
-        status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
-        content=AnthropicErrorResponse(
-            error=AnthropicError(
-                type="internal_error",
-                message=sanitize_message(str(e)),
-            )
-        ).model_dump(),
     )
 
 
@@ -95,7 +71,11 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
         generator = await handler.create_messages(request, raw_request)
     except Exception as e:
         logger.exception("Error in create_messages: %s", e)
-        return _translate_exception(e)
+        # Follow the exception-handler logic in server_utils.py: let
+        # create_error_response map every exception type (client-caused errors
+        # like conversion ValidationError become 4xx), then convert the result
+        # to the Anthropic error format.
+        return translate_error_response(create_error_response(e))
 
     if isinstance(generator, ErrorResponse):
         return translate_error_response(generator)
@@ -133,7 +113,7 @@ async def count_tokens(request: AnthropicCountTokensRequest, raw_request: Reques
         response = await handler.count_tokens(request, raw_request)
     except Exception as e:
         logger.exception("Error in count_tokens: %s", e)
-        return _translate_exception(e)
+        return translate_error_response(create_error_response(e))
 
     if isinstance(response, ErrorResponse):
         return translate_error_response(response)

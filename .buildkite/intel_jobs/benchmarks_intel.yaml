@@ -1,8 +1,8 @@
-group: Benchmarks
+group: XPU Benchmarks
 depends_on: 
   - image-build-xpu
 steps:
-- label: Benchmarks CLI Test
+- label: XPU Benchmarks CLI Test
   key: benchmarks-cli-test
   timeout_in_minutes: 40
   device: intel_gpu

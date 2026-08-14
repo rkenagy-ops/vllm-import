@@ -1,4 +1,4 @@
-group: Basic Correctness
+group: XPU Basic Correctness
 depends_on:
   - image-build-xpu
 steps:

@@ -217,6 +217,13 @@ steps:
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
     - pytest -v -s v1/spec_decode/test_speculators_correctness.py -m slow_test
+  mirror:
+    amd:
+      dind: false
+      device: mi300_1
+      timeout_in_minutes: 40
+      depends_on:
+      - image-build-amd
 
 - label: Spec Decode DeepSeek MTP Parallel Load (2xB200-2xMI300)
   key: spec-decode-deepseek-mtp-parallel-load-2xb200-2xmi300

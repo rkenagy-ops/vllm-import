@@ -30,7 +30,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -74,16 +74,21 @@ class MooncakeStoreScheduler:
         self.enable_partial_hash_hits = partial_hash_hits_enabled(
             kv_cache_config.kv_cache_groups, self._hash_block_size
         )
+        mamba_groups = {
+            group_id: group.kv_cache_spec
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            if isinstance(group.kv_cache_spec, MambaSpec)
+        }
+        assert all(
+            spec.mamba_cache_mode == "align" for spec in mamba_groups.values()
+        ), "MooncakeStoreScheduler requires mamba_cache_mode='align'"
+        self._boundary_state_group_ids = frozenset(mamba_groups)
 
         self._gpu_block_pool: BlockPool | None = None
         self._boundary_handoff_ids = itertools.count(1)
-        # Each accepted handoff owns one BlockPool ref until every worker rank
-        # reports it terminal. The cap bounds retained refs if acknowledgements
-        # stop; new optional saves are dropped instead of risking stale reads.
+        # Each handoff owns one BlockPool ref until every worker rank reports it
+        # terminal.
         self._inflight_handoffs: dict[int, KVCacheBlock] = {}
-        self._max_inflight_handoffs = int(
-            kvc_extra_config.get("max_inflight_boundary_state_offloads", 8)
-        )
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
@@ -410,12 +415,8 @@ class MooncakeStoreScheduler:
                     continue
                 if block_id == NULL_BLOCK_ID:
                     continue
-                if len(self._inflight_handoffs) >= self._max_inflight_handoffs:
-                    logger.debug(
-                        "Dropping boundary-state offload: %d hand-offs in flight",
-                        len(self._inflight_handoffs),
-                    )
-                    break
+                if group_id not in self._boundary_state_group_ids:
+                    continue
                 handoff_id = next(self._boundary_handoff_ids)
                 block = self._gpu_block_pool.blocks[block_id]
                 self._gpu_block_pool.touch((block,))

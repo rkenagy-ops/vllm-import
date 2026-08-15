@@ -31,7 +31,6 @@ def _make_bare_scheduler(
     *,
     hash_block_size: int = 16,
     enable_partial_hash_hits: bool = False,
-    max_inflight_handoffs: int = 8,
 ) -> MooncakeStoreScheduler:
     scheduler = object.__new__(MooncakeStoreScheduler)
     scheduler.kv_role = "kv_both"
@@ -47,7 +46,7 @@ def _make_bare_scheduler(
     scheduler._gpu_block_pool = _FakeBlockPool()
     scheduler._boundary_handoff_ids = itertools.count(1)
     scheduler._inflight_handoffs = {}
-    scheduler._max_inflight_handoffs = max_inflight_handoffs
+    scheduler._boundary_state_group_ids = frozenset({1})
     return scheduler
 
 
@@ -836,36 +835,6 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
     assert set(scheduler._inflight_handoffs) == {1, 2}
 
 
-def test_boundary_state_claims_stop_at_inflight_limit():
-    # Each claim pins a mamba state block, so past the cap the remaining
-    # hand-offs are simply not claimed: a lost cache-save opportunity, never an
-    # early release of a block whose transfer is still queued.
-    scheduler = _make_bare_scheduler(
-        hash_block_size=4, enable_partial_hash_hits=True, max_inflight_handoffs=2
-    )
-    _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
-    out = _make_offload_only_output([(1, 7, 16), (1, 8, 32), (1, 9, 48)])
-
-    meta = scheduler.build_connector_meta(out)
-
-    assert meta.requests[0].boundary_state_offloads == [(1, 1, 7, 16), (2, 1, 8, 32)]
-    assert [block.block_id for block in scheduler._gpu_block_pool.touched] == [7, 8]
-    assert set(scheduler._inflight_handoffs) == {1, 2}
-
-    # Still saturated on the next step, so nothing new is claimed...
-    out = _make_offload_only_output([(1, 10, 48)])
-    assert scheduler.build_connector_meta(out).requests == []
-    assert [block.block_id for block in scheduler._gpu_block_pool.touched] == [7, 8]
-
-    # ...until the worker reports both sends done, which releases both pins.
-    scheduler.update_boundary_handoff_watermark(2)
-    assert [block.block_id for block in scheduler._gpu_block_pool.freed] == [7, 8]
-    out = _make_offload_only_output([(1, 10, 48)])
-    meta = scheduler.build_connector_meta(out)
-    assert meta.requests[0].boundary_state_offloads == [(3, 1, 10, 48)]
-    assert set(scheduler._inflight_handoffs) == {3}
-
-
 def test_boundary_state_release_is_per_entry():
     # The watermark releases exactly the entries the worker has finished with;
     # a later, still-queued hand-off keeps its pin.
@@ -956,6 +925,7 @@ def test_resumed_partial_tail_uses_handoff_boundary():
 
 def test_resumed_partial_tail_attached_to_save_keeps_handoff_boundary():
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler._boundary_state_group_ids = frozenset({0})
     request = SimpleNamespace(
         all_token_ids=list(range(48)),
         block_hashes=[b"h0", b"h1", b"h2"],

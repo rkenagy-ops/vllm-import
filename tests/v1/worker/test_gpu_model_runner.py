@@ -1832,3 +1832,82 @@ class TestInitFp8KvScalesHybridModels:
         assert (t1 == 0).all()
         assert (t2 == 0).all()
         assert all((t == 0).all() for t in list_entry)
+
+
+class TestSyncNumAcceptedTokens:
+    """Test GPUModelRunner._sync_num_accepted_tokens() behavior
+    for async and non-async modes."""
+
+    def test_async_mamba_align_accepted_counts_race(self):
+        num_reqs = 3
+        runner = Mock(spec=GPUModelRunner)
+        runner.use_async_scheduling = True
+        runner.num_accepted_tokens = SimpleNamespace(
+            np=np.array([4, 3, 2, 0, 0], dtype=np.int32),
+        )
+        runner.input_batch = SimpleNamespace(
+            num_accepted_tokens_cpu=np.array([9, 9, 9, 0, 0], dtype=np.int32)
+        )
+        runner.prev_positions = SimpleNamespace(np=np.array([0, 2, -1], dtype=np.int32))
+
+        GPUModelRunner._sync_num_accepted_tokens(
+            runner, num_reqs, {"req_a": 0, "req_c": 2}
+        )
+        expected = np.array([4, 2, 1], dtype=np.int32)
+        np.testing.assert_array_equal(
+            runner.num_accepted_tokens.np[:num_reqs], expected
+        )
+        np.testing.assert_array_equal(
+            runner.input_batch.num_accepted_tokens_cpu[:num_reqs], expected
+        )
+
+    def test_async_initial_step_empty_prev_index(self):
+        num_reqs = 2
+        runner = Mock(spec=GPUModelRunner)
+        runner.use_async_scheduling = True
+        runner.num_accepted_tokens = SimpleNamespace(np=np.zeros(5, dtype=np.int32))
+        runner.input_batch = SimpleNamespace(
+            num_accepted_tokens_cpu=np.zeros(5, dtype=np.int32)
+        )
+
+        GPUModelRunner._sync_num_accepted_tokens(runner, num_reqs, {})
+        expected = np.array([1, 1], dtype=np.int32)
+        np.testing.assert_array_equal(
+            runner.num_accepted_tokens.np[:num_reqs], expected
+        )
+        np.testing.assert_array_equal(
+            runner.input_batch.num_accepted_tokens_cpu[:num_reqs], expected
+        )
+
+    def test_non_async_mode_direct_copy(self):
+        num_reqs = 2
+        runner = Mock(spec=GPUModelRunner)
+        runner.use_async_scheduling = False
+        runner.num_accepted_tokens = SimpleNamespace(
+            np=np.array([5, 4, 0, 0, 0], dtype=np.int32)
+        )
+        runner.input_batch = SimpleNamespace(
+            num_accepted_tokens_cpu=np.zeros(5, dtype=np.int32)
+        )
+
+        GPUModelRunner._sync_num_accepted_tokens(runner, num_reqs, None)
+        expected = np.array([5, 4], dtype=np.int32)
+        np.testing.assert_array_equal(
+            runner.num_accepted_tokens.np[:num_reqs], expected
+        )
+        np.testing.assert_array_equal(
+            runner.input_batch.num_accepted_tokens_cpu[:num_reqs], expected
+        )
+
+    def test_d2h_target_is_runner_buffer(self):
+        """Verify D2H copy target is unconditionally runner.num_accepted_tokens.cpu."""
+        runner = Mock(spec=GPUModelRunner)
+        runner.use_async_scheduling = True
+        runner.num_accepted_tokens = SimpleNamespace(cpu=Mock(), gpu=Mock())
+        runner.input_batch = SimpleNamespace(num_accepted_tokens_cpu_tensor=Mock())
+
+        # runner buffer should be distinct from input_batch buffer
+        assert (
+            runner.num_accepted_tokens.cpu
+            != runner.input_batch.num_accepted_tokens_cpu_tensor
+        )

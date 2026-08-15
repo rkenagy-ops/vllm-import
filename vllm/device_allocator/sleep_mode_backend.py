@@ -87,6 +87,14 @@ class SleepModeBackend(ABC):
         return False
 
     @classmethod
+    def requires_communicator_suspend(cls) -> bool:
+        """If True, the worker suspends device communicators (e.g. NCCL via
+        ``ncclCommSuspend``) after ``suspend`` and resumes them after
+        ``resume``. Backends whose mechanism already covers communicator state
+        (e.g. process checkpoint) must return False."""
+        return False
+
+    @classmethod
     def preserves_compiled_artifacts(cls) -> bool:
         """If True, torch.compile / JIT kernels survive suspend/resume and need
         not be recompiled on resume."""
@@ -134,8 +142,14 @@ class CuMemBackend(SleepModeBackend):
 
     @classmethod
     def preserves_communicators(cls) -> bool:
-        # Communicator buffers (e.g. NCCL) live outside CuMemAllocator's pool, so
-        # an allocator-level sleep leaves them intact (no reinit needed on resume).
+        # Communicator identity and topology survive memory suspension, so no
+        # reinitialization is needed on resume.
+        return True
+
+    @classmethod
+    def requires_communicator_suspend(cls) -> bool:
+        # NCCL buffers live outside the allocator pool; the worker reclaims
+        # them via communicator suspend hooks.
         return True
 
 
